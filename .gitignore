@@ -1,0 +1,11 @@
+.streamlit/secrets.toml
+*.env
+angelone.env
+angel_scrip_cache.json
+paper_trades.json
+logs/
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

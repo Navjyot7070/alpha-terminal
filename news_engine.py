@@ -1,0 +1,237 @@
+"""Multi-source RSS & Google News sentiment engine with word-boundary matching."""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import quote
+
+import requests
+
+POSITIVE_WORDS = [
+    "surge", "surges", "surged", "gain", "gains", "gained", "rise", "rises", "rising",
+    "rally", "rallies", "rallied", "beat", "beats", "growth", "profit", "profits",
+    "strong", "upgrade", "upgraded", "record", "high", "buy", "bullish", "outperform",
+    "wins", "win", "won", "order", "orders", "expansion", "approval", "approved",
+    "positive", "soar", "soars", "soared", "jump", "jumps", "jumped", "boost", "dividend",
+]
+
+NEGATIVE_WORDS = [
+    "fall", "falls", "falling", "fell", "drop", "drops", "dropped", "loss", "losses",
+    "weak", "weakness", "downgrade", "downgraded", "sell", "selling", "bearish",
+    "underperform", "fraud", "probe", "decline", "declines", "declined", "miss", "misses",
+    "missed", "cut", "cuts", "negative", "lawsuit", "debt", "warning", "crash", "tumble",
+    "tumbles", "slump", "slumps", "plunge", "plunges", "penalty", "fine",
+]
+
+# Phrases evaluated before single-word scoring to prevent cancellation or inversion.
+PHRASE_OVERRIDES: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(r"\bprofit\s+(?:falls|fell|drops|dropped|declines|slumps|dips)\b", re.I), -2),
+    (re.compile(r"\bnet\s+loss\b", re.I), -2),
+    (re.compile(r"\b(?:narrows|cuts|trims|reduces)\s+loss(?:es)?\b", re.I), 1),
+    (re.compile(r"\bbeats?\s+(?:estimates|expectations|forecasts)\b", re.I), 2),
+    (re.compile(r"\bmiss(?:es|ed)?\s+(?:estimates|expectations|forecasts)\b", re.I), -2),
+    (re.compile(r"\b(?:bag|bags|bagged|wins|won|secures|secured)\s+order\b", re.I), 2),
+    (re.compile(r"\bno\s+(?:fall|drop|decline|loss)\b", re.I), 1),
+    (re.compile(r"\bprice\s+cut\b", re.I), -1),
+]
+
+_POS_PATTERNS = [re.compile(rf"\b{re.escape(w)}\b", re.I) for w in POSITIVE_WORDS]
+_NEG_PATTERNS = [re.compile(rf"\b{re.escape(w)}\b", re.I) for w in NEGATIVE_WORDS]
+
+RSS_FEEDS = {
+    "Moneycontrol": "https://www.moneycontrol.com/rss/latestnews.xml",
+    "Economic Times": "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
+    "Mint Markets": "https://www.livemint.com/rss/markets",
+    "ET Stocks": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
+}
+
+# Explicit unambiguous aliases so short symbols like BEL, HAL, LT, IOC don't false-match.
+STOCK_NEWS_ALIASES: dict[str, list[str]] = {
+    "SBIN": ["sbi", "state bank of india", "state bank"],
+    "HDFCBANK": ["hdfc bank", "hdfcbank"],
+    "ICICIBANK": ["icici bank", "icicibank"],
+    "AXISBANK": ["axis bank", "axisbank"],
+    "KOTAKBANK": ["kotak bank", "kotak mahindra"],
+    "INDUSINDBK": ["indusind", "indusind bank"],
+    "BANKBARODA": ["bank of baroda", "bob"],
+    "PNB": ["pnb", "punjab national bank"],
+    "BAJFINANCE": ["bajaj finance"],
+    "BAJAJFINSV": ["bajaj finserv"],
+    "INFY": ["infosys", "infy"],
+    "TCS": ["tcs", "tata consultancy"],
+    "WIPRO": ["wipro"],
+    "HCLTECH": ["hcl tech", "hcltech", "hcl technologies"],
+    "TECHM": ["tech mahindra", "techm"],
+    "LTIM": ["ltimindtree", "ltim"],
+    "RELIANCE": ["reliance", "ril"],
+    "ONGC": ["ongc"],
+    "COALINDIA": ["coal india"],
+    "POWERGRID": ["power grid", "powergrid"],
+    "NTPC": ["ntpc"],
+    "IOC": ["indian oil", "ioc"],
+    "BPCL": ["bpcl", "bharat petroleum"],
+    "TATAPOWER": ["tata power"],
+    "TATASTEEL": ["tata steel"],
+    "JSWSTEEL": ["jsw steel"],
+    "HINDALCO": ["hindalco"],
+    "VEDL": ["vedanta", "vedl"],
+    "NMDC": ["nmdc"],
+    "MARUTI": ["maruti", "maruti suzuki"],
+    "TATAMOTORS": ["tata motors"],
+    "M&M": ["mahindra & mahindra", "m&m", "mahindra"],
+    "BAJAJ-AUTO": ["bajaj auto"],
+    "EICHERMOT": ["eicher motors", "royal enfield"],
+    "HEROMOTOCO": ["hero motocorp"],
+    "SUNPHARMA": ["sun pharma"],
+    "DRREDDY": ["dr reddy", "dr. reddy"],
+    "CIPLA": ["cipla"],
+    "LUPIN": ["lupin"],
+    "DIVISLAB": ["divi's lab", "divis lab", "divislab"],
+    "ITC": ["itc"],
+    "HINDUNILVR": ["hindustan unilever", "hul"],
+    "NESTLEIND": ["nestle india", "nestle"],
+    "BRITANNIA": ["britannia"],
+    "TRENT": ["trent"],
+    "BEL": ["bharat electronics", "bel"],
+    "HAL": ["hindustan aeronautics", "hal"],
+    "LT": ["larsen & toubro", "larsen", "l&t"],
+    "BHARTIARTL": ["bharti airtel", "airtel"],
+    "ADANIPORTS": ["adani ports"],
+    "ADANIENT": ["adani enterprises"],
+    "TITAN": ["titan company", "titan"],
+}
+
+
+def score_headline(text: str) -> int:
+    """Score a news headline using context phrases + word-boundary sentiment words."""
+    if not text:
+        return 0
+    cleaned = text
+    phrase_score = 0
+    for pattern, weight in PHRASE_OVERRIDES:
+        if pattern.search(cleaned):
+            phrase_score += weight
+            cleaned = pattern.sub(" ", cleaned)
+
+    pos = sum(1 for p in _POS_PATTERNS if p.search(cleaned))
+    neg = sum(1 for p in _NEG_PATTERNS if p.search(cleaned))
+    return phrase_score + pos - neg
+
+
+def fetch_rss_items(url: str, source_name: str, limit: int = 15) -> list[dict]:
+    """Fetch and parse RSS items safely."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    out: list[dict] = []
+    try:
+        resp = requests.get(url, headers=headers, timeout=4)
+        if resp.status_code != 200 or not resp.content:
+            return out
+        root = ET.fromstring(resp.content)
+        for item in root.findall(".//item")[:limit]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            if title:
+                out.append({
+                    "title": title,
+                    "link": link,
+                    "source": source_name,
+                    "delta": score_headline(title),
+                })
+    except Exception:
+        pass
+    return out
+
+
+def fetch_all_news_pool() -> list[dict]:
+    """Fetch deduplicated headlines across Google News and Indian financial RSS feeds."""
+    all_items: list[dict] = []
+    gnews_url = (
+        "https://news.google.com/rss/search?q="
+        + quote("Nifty Sensex NSE stock market India when:1d")
+        + "&hl=en-IN&gl=IN&ceid=IN:en"
+    )
+    tasks = [("Google News", gnews_url, 18)] + [
+        (src, url, 18) for src, url in RSS_FEEDS.items()
+    ]
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futs = [ex.submit(fetch_rss_items, url, src, lim) for src, url, lim in tasks]
+        for fut in as_completed(futs):
+            all_items.extend(fut.result())
+
+    seen: set[str] = set()
+    unique: list[dict] = []
+    for it in all_items:
+        k = it["title"].lower()
+        if k not in seen:
+            seen.add(k)
+            unique.append(it)
+    return unique
+
+
+def get_market_news_teji_mandi(pool: list[dict]) -> dict:
+    """Aggregate overall market news mood in Marathi + English."""
+    raw_score = sum(x["delta"] for x in pool)
+    if raw_score >= 4:
+        mood = "तेजी (BULLISH)"
+        adj = 2
+    elif raw_score <= -4:
+        mood = "मंदी (BEARISH)"
+        adj = -2
+    else:
+        mood = "तटस्थ / मिश्र (NEUTRAL)"
+        adj = 0
+    return {"mood": mood, "adj": adj, "raw_score": raw_score, "items": pool}
+
+
+def _build_stock_patterns(name: str, ticker: str) -> list[re.Pattern[str]]:
+    sym = ticker.replace(".NS", "").upper()
+    aliases = list(STOCK_NEWS_ALIASES.get(sym, []))
+    if not aliases:
+        aliases.append(name.lower())
+        if len(sym) >= 3:
+            aliases.append(sym.lower())
+
+    patterns: list[re.Pattern[str]] = []
+    for kw in aliases:
+        kw_clean = kw.strip().lower()
+        if not kw_clean:
+            continue
+        # For uppercase-only short abbreviations like BEL, HAL, IOC, ITC, L&T, require word boundaries
+        # and avoid matching common lowercase English words when ticker is <= 3 chars unless case/word boundary matches.
+        if kw_clean in {"bel", "hal", "ioc", "bob", "ril", "pnb"}:
+            # Match whole word; for 'bel' / 'hal' prefer uppercase ticker OR full company name (already in aliases)
+            if kw_clean in {"bel", "hal"}:
+                patterns.append(re.compile(rf"\b{re.escape(kw_clean.upper())}\b"))
+            else:
+                patterns.append(re.compile(rf"\b{re.escape(kw_clean)}\b", re.I))
+        else:
+            patterns.append(re.compile(rf"(?<!\w){re.escape(kw_clean)}(?!\w)", re.I))
+    return patterns
+
+
+def match_stock_news_fast(name: str, ticker: str, pool: list[dict]) -> tuple[int, str, list[dict]]:
+    """Match headlines relevant to a specific stock using word-boundary patterns."""
+    patterns = _build_stock_patterns(name, ticker)
+    matched = [
+        it for it in pool
+        if any(p.search(it.get("title", "")) for p in patterns)
+    ]
+    total_delta = sum(x["delta"] for x in matched)
+    sources_used = sorted({x["source"] for x in matched})
+
+    if total_delta >= 2:
+        news_score = 2
+        status = f"तेजीचे संकेत ({', '.join(sources_used[:3])})"
+    elif total_delta <= -2:
+        news_score = -2
+        status = f"मंदीचे संकेत ({', '.join(sources_used[:3])})"
+    else:
+        news_score = 0
+        status = (
+            f"बातम्या मिश्र/तटस्थ ({', '.join(sources_used[:3])})"
+            if sources_used else "ताज्या बातम्या नाहीत"
+        )
+    return news_score, status, matched[:8]
