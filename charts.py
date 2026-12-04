@@ -8,6 +8,14 @@ from candle_patterns import summarize_recent_patterns
 from trading_engine import add_intraday_indicators, sf
 
 
+def _fmt_chart_time(ts: object, times: list[str], fallback: str) -> str:
+    """Format a timestamp to match ECharts category axis labels, with safe fallback."""
+    if ts is None or not times:
+        return fallback
+    lbl = ts.strftime("%d-%b %H:%M") if hasattr(ts, "strftime") else str(ts)
+    return lbl if lbl in times else fallback
+
+
 def build_candlestick_echarts(
     df_raw: pd.DataFrame,
     title: str,
@@ -19,12 +27,14 @@ def build_candlestick_echarts(
     pdl: float = 0.0,
     max_bars: int = 240,
     show_pattern_pins: bool = True,
+    smc_analysis: dict | None = None,
 ) -> tuple[dict | None, dict]:
     """
     Build a TradingView-style Apache ECharts option dict with:
     - Mouse-wheel zoom & drag-scroll (`dataZoom` inside + bottom slider)
     - Synced crosshair (`axisPointer`) across price and volume panels
     - Candlestick + EMA9 + EMA20 + VWAP + Entry/SL/T1/T2/PDH/PDL/LTP markLines
+    - Optional SMC Liquidity Scalping overlays (POI OB/FVG markArea, BOS/Sweep/Entry pins, Liquidity & 1:2/1:3 BE lines)
     Returns (echarts_spec_or_None, live_candle_summary).
     """
     df_ind = add_intraday_indicators(df_raw)
@@ -95,8 +105,9 @@ def build_candlestick_echarts(
             "label": {"formatter": f"LTP {ltp:,.2f}", "position": "insideEndTop", "color": "#F8FAFC"},
         }
     ]
+    smc_setup = (smc_analysis or {}).get("setup")
     has_trade_setup = entry > 0 and sl > 0 and abs(entry - sl) > 1e-6
-    if has_trade_setup:
+    if has_trade_setup and not smc_setup:
         for lbl, val, clr in [
             ("Entry", entry, "#38BDF8"),
             ("SL", sl, "#F87171"),
@@ -118,6 +129,82 @@ def build_candlestick_echarts(
                 "lineStyle": {"color": clr, "type": "dotted", "width": 1.2},
                 "label": {"formatter": f"{lbl} {val:,.2f}", "position": "insideStartTop", "color": clr},
             })
+
+    # SMC Liquidity Scalping overlays: POI zones (markArea), Liquidity Pools, BOS, Sweep & Management lines
+    mark_areas = []
+    if smc_analysis:
+        end_x = times[-1]
+        for z in smc_analysis.get("poi_zones", []):
+            start_x = _fmt_chart_time(z.get("time"), times, times[0])
+            is_bull = z.get("bias") == "BULLISH"
+            is_hp = bool(z.get("is_high_prob"))
+            if is_hp:
+                fill = "rgba(16, 185, 129, 0.22)" if is_bull else "rgba(244, 63, 94, 0.22)"
+                border = "#34D399" if is_bull else "#FB7185"
+                txt_clr = "#6EE7B7" if is_bull else "#FDA4AF"
+            else:
+                fill = "rgba(56, 189, 248, 0.14)" if is_bull else "rgba(251, 146, 60, 0.14)"
+                border = "#38BDF8" if is_bull else "#FB923C"
+                txt_clr = "#BAE6FD" if is_bull else "#FED7AA"
+
+            mark_areas.append([
+                {
+                    "name": z["label"],
+                    "xAxis": start_x,
+                    "yAxis": round(float(z["low"]), 2),
+                    "itemStyle": {
+                        "color": fill,
+                        "borderColor": border,
+                        "borderWidth": 1.2 if is_hp else 0.9,
+                        "borderType": "dashed" if is_hp else "dotted",
+                    },
+                    "label": {
+                        "show": True,
+                        "position": "insideTopLeft",
+                        "color": txt_clr,
+                        "fontSize": 10,
+                        "backgroundColor": "rgba(11, 15, 25, 0.72)",
+                        "padding": [2, 4],
+                        "borderRadius": 3,
+                    },
+                },
+                {
+                    "xAxis": end_x,
+                    "yAxis": round(float(z["high"]), 2),
+                },
+            ])
+
+        struct = smc_analysis.get("structure") or {}
+        for eq in (struct.get("eqh") or [])[-2:]:
+            mark_lines.append({
+                "yAxis": round(float(eq["price"]), 2),
+                "name": "EQH",
+                "lineStyle": {"color": "#F59E0B", "type": "dashed", "width": 1.1},
+                "label": {"formatter": f"EQH Liq {eq['price']:,.2f}", "position": "insideStartTop", "color": "#FCD34D"},
+            })
+        for eq in (struct.get("eql") or [])[-2:]:
+            mark_lines.append({
+                "yAxis": round(float(eq["price"]), 2),
+                "name": "EQL",
+                "lineStyle": {"color": "#38BDF8", "type": "dashed", "width": 1.1},
+                "label": {"formatter": f"EQL Liq {eq['price']:,.2f}", "position": "insideStartBottom", "color": "#7DD3FC"},
+            })
+
+        if smc_setup:
+            for lbl, val, clr, ltype in [
+                (f"SMC {smc_setup['side']}", smc_setup["entry"], "#38BDF8", "solid"),
+                ("Sweep SL", smc_setup["sl"], "#EF4444", "dashed"),
+                ("1:2 (50% + BE)", smc_setup["rr_1_2"], "#FACC15", "dotted"),
+                ("1:3 (50% + BE)", smc_setup["rr_1_3"], "#A3E635", "dotted"),
+                (f"Target ({smc_setup['target_label']})", smc_setup["target"], "#22C55E", "dashed"),
+            ]:
+                if val > 0:
+                    mark_lines.append({
+                        "yAxis": round(float(val), 2),
+                        "name": lbl,
+                        "lineStyle": {"color": clr, "type": ltype, "width": 1.5},
+                        "label": {"formatter": f"{lbl}: {val:,.2f}", "position": "insideEndTop", "color": clr},
+                    })
 
     # Pattern markPoints directly on candles (clear full names with pill background)
     mark_points = []
@@ -190,6 +277,80 @@ def build_candlestick_echarts(
                         "borderRadius": 4,
                         "padding": [2, 5],
                         "fontSize": 10,
+                    },
+                })
+
+    if smc_analysis:
+        active_bos = smc_analysis.get("active_bos")
+        if active_bos and active_bos.get("time") is not None:
+            bos_x = _fmt_chart_time(active_bos["time"], times, "")
+            if bos_x:
+                is_bull_bos = active_bos.get("bias") == "BULLISH"
+                mark_points.append({
+                    "name": active_bos["label"],
+                    "coord": [bos_x, round(float(active_bos["price"]), 2)],
+                    "value": active_bos["label"],
+                    "symbol": "pin",
+                    "symbolSize": 22,
+                    "itemStyle": {"color": "#22D3EE" if is_bull_bos else "#F472B6"},
+                    "label": {
+                        "show": True,
+                        "position": "top" if is_bull_bos else "bottom",
+                        "color": "#CFFAFE" if is_bull_bos else "#FCE7F3",
+                        "backgroundColor": "rgba(11, 15, 25, 0.9)",
+                        "borderColor": "#0891B2" if is_bull_bos else "#BE185D",
+                        "borderWidth": 1,
+                        "borderRadius": 4,
+                        "padding": [2, 5],
+                        "fontSize": 10,
+                    },
+                })
+
+        sweep = smc_analysis.get("sweep")
+        if sweep:
+            sw_x = _fmt_chart_time(sweep.get("sweep_time"), times, "")
+            cf_x = _fmt_chart_time(sweep.get("confirm_time"), times, "")
+            is_buy_sw = (smc_setup or {}).get("side") == "BUY"
+            if sw_x:
+                mark_points.append({
+                    "name": "Liquidity Sweep",
+                    "coord": [sw_x, round(float(sweep["sweep_price"]), 2)],
+                    "value": "⚡ Sweep",
+                    "symbol": "diamond",
+                    "symbolSize": 13,
+                    "symbolOffset": [0, 13 if is_buy_sw else -13],
+                    "itemStyle": {"color": "#FACC15"},
+                    "label": {
+                        "show": True,
+                        "position": "bottom" if is_buy_sw else "top",
+                        "color": "#FEF08A",
+                        "backgroundColor": "rgba(11, 15, 25, 0.92)",
+                        "borderColor": "#CA8A04",
+                        "borderWidth": 1,
+                        "borderRadius": 4,
+                        "padding": [2, 5],
+                        "fontSize": 10,
+                    },
+                })
+            if cf_x and smc_setup:
+                mark_points.append({
+                    "name": f"SMC {smc_setup['side']}",
+                    "coord": [cf_x, round(float(smc_setup["entry"]), 2)],
+                    "value": f"SMC {smc_setup['side']}",
+                    "symbol": "arrow",
+                    "symbolSize": 14,
+                    "symbolRotate": 0 if is_buy_sw else 180,
+                    "symbolOffset": [0, 16 if is_buy_sw else -16],
+                    "itemStyle": {"color": "#22C55E" if is_buy_sw else "#EF4444"},
+                    "label": {
+                        "show": True,
+                        "position": "bottom" if is_buy_sw else "top",
+                        "color": "#FFFFFF",
+                        "backgroundColor": "#15803D" if is_buy_sw else "#B91C1C",
+                        "borderRadius": 4,
+                        "padding": [3, 6],
+                        "fontSize": 10,
+                        "fontWeight": 600,
                     },
                 })
 
@@ -307,6 +468,10 @@ def build_candlestick_echarts(
                 },
                 "markPoint": {
                     "data": mark_points,
+                },
+                "markArea": {
+                    "silent": True,
+                    "data": mark_areas,
                 },
             },
             {

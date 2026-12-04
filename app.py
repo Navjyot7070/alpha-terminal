@@ -24,6 +24,7 @@ from data_fetcher import (
     get_cached_angel_quotes,
     get_cached_news_pool,
 )
+from liquidity_scalping import analyze_liquidity_scalping
 from news_engine import get_market_news_teji_mandi, match_stock_news_fast
 from paper_trades import (
     add_paper_trade,
@@ -553,7 +554,7 @@ def render_terminal_workspace() -> None:
             st.caption("माऊस व्हीलने Zoom करा, ड्रॅग करून Scroll करा किंवा तळाचा स्लायडर वापरा.")
 
             instrument_options = ["NIFTY 50", "BANK NIFTY"] + idf["name"].tolist()
-            c_sel1, c_sel2, c_sel3, c_sel4 = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
+            c_sel1, c_sel2, c_sel3, c_sel4, c_sel5 = st.columns([2, 1, 1.2, 0.8, 1], vertical_alignment="bottom")
             with c_sel1:
                 chosen_name = st.selectbox("चार्ट व Backtest साठी निवडा", instrument_options, key="chart_pick")
             with c_sel2:
@@ -567,6 +568,8 @@ def render_terminal_workspace() -> None:
                 )
             with c_sel4:
                 show_pins = st.toggle("Pattern पिन", value=True, key="chart_pins")
+            with c_sel5:
+                show_smc = st.toggle("Liquidity SMC", value=True, key="chart_smc")
 
             if chosen_name == "NIFTY 50":
                 chosen_ticker = "^NSEI"
@@ -591,9 +594,22 @@ def render_terminal_workspace() -> None:
                     df_live = (intra_15m_map if tf == "15m" else intra_5m_map).get(chosen_ticker, pd.DataFrame())
                     data_src = "Batch Cache"
 
+                smc_analysis = None
+                if show_smc and not df_live.empty:
+                    df_5m_src = df_live if tf == "5m" else intra_5m_map.get(chosen_ticker, pd.DataFrame())
+                    df_15m_src = df_live if tf == "15m" else intra_15m_map.get(chosen_ticker, pd.DataFrame())
+                    df_1m_src = df_live if tf == "1m" else None
+                    smc_analysis = analyze_liquidity_scalping(
+                        df_chart_raw=df_live,
+                        df_5m_raw=df_5m_src,
+                        df_15m_raw=df_15m_src,
+                        df_1m_raw=df_1m_src,
+                    )
+
                 spec, live_ohlc = build_candlestick_echarts(
                     df_live,
-                    title=f"{chosen_name} ({tf}) [{data_src}] — EMA9 (निळा) | EMA20 (पिवळा) | VWAP (जांभळा)",
+                    title=f"{chosen_name} ({tf}) [{data_src}] — EMA9 | EMA20 | VWAP"
+                    + (" | SMC POI & Sweep" if show_smc else ""),
                     entry=sf(chosen_info.get("entry")),
                     sl=sf(chosen_info.get("sl")),
                     t1=sf(chosen_info.get("t1")),
@@ -601,6 +617,7 @@ def render_terminal_workspace() -> None:
                     pdh=sf(chosen_info.get("pdh")),
                     pdl=sf(chosen_info.get("pdl")),
                     show_pattern_pins=show_pins,
+                    smc_analysis=smc_analysis,
                 )
 
                 if spec is not None and live_ohlc:
@@ -649,6 +666,62 @@ def render_terminal_workspace() -> None:
                         key=f"echarts_{chosen_ticker}_{tf}",
                         alt=f"{chosen_name} {tf} interactive candlestick chart with zoom, scroll, EMA9, EMA20, VWAP, patterns and volume",
                     )
+
+                    if smc_analysis:
+                        with st.container(border=True):
+                            st.markdown("#### 🎯 Liquidity Scalping Strategy (5-Step Live Chart Analysis)")
+                            mtf = smc_analysis["mtf"]
+                            s_col1, s_col2, s_col3 = st.columns(3)
+                            with s_col1:
+                                st.badge(
+                                    f"15m ट्रेंड: {mtf['trend_15m']}",
+                                    color="green" if mtf["trend_15m"] == "BULLISH" else ("red" if mtf["trend_15m"] == "BEARISH" else "yellow"),
+                                )
+                            with s_col2:
+                                st.badge(
+                                    f"5m ट्रेंड: {mtf['trend_5m']}",
+                                    color="green" if mtf["trend_5m"] == "BULLISH" else ("red" if mtf["trend_5m"] == "BEARISH" else "yellow"),
+                                )
+                            with s_col3:
+                                st.badge(
+                                    smc_analysis["status_label"],
+                                    color=smc_analysis["status_color"],
+                                )
+
+                            setup = smc_analysis.get("setup")
+                            if setup:
+                                sm1, sm2, sm3, sm4, sm5 = st.columns(5)
+                                sm1.metric(f"Entry ({setup['side']})", f"{pfx}{setup['entry']:,.2f}", border=True, height="stretch")
+                                sm2.metric("Sweep Stop-Loss", f"{pfx}{setup['sl']:,.2f}", delta=f"Risk: {setup['risk']:,.2f}", delta_color="off", border=True, height="stretch")
+                                sm3.metric("1:2 (50% Book + BE)", f"{pfx}{setup['rr_1_2']:,.2f}", delta=f"BE: {pfx}{setup['break_even']:,.2f}", delta_color="off", border=True, height="stretch")
+                                sm4.metric("1:3 (50% Book + BE)", f"{pfx}{setup['rr_1_3']:,.2f}", border=True, height="stretch")
+                                sm5.metric(setup["target_label"], f"{pfx}{setup['target']:,.2f}", border=True, height="stretch")
+                                st.success(setup["management_rule"], title="Trade Management नियम")
+                            elif smc_analysis["status"] == "NO_TRADE_CONFLICT":
+                                st.error(mtf["reason"], title="NO TRADE / WAIT — MTF Alignment Conflict")
+                            elif smc_analysis["status"] == "NEAR_POI_ALERT":
+                                st.info(smc_analysis["status_label"], title="POI Alert — Sweep व Confirmation ची वाट पहा")
+                            else:
+                                st.warning(smc_analysis["status_label"], title="Waiting State")
+
+                            step_rows = [
+                                {
+                                    "पायरी": st_item["step"],
+                                    "स्थिती": (
+                                        "✅ पूर्ण" if st_item["state"] == "done"
+                                        else ("🔔 Alert" if st_item["state"] == "active"
+                                        else ("🚫 बंद" if st_item["state"] == "blocked" else "⏳ प्रतीक्षा"))
+                                    ),
+                                    "तपशील": st_item["detail"],
+                                }
+                                for st_item in smc_analysis.get("steps", [])
+                            ]
+                            if step_rows:
+                                st.dataframe(
+                                    pd.DataFrame(step_rows),
+                                    hide_index=True,
+                                    alt=f"{chosen_name} 5-step liquidity scalping checklist",
+                                )
 
                     pats = live_ohlc.get("recent_patterns", [])
                     st.markdown("#### 🕯️ अलीकडील Pro Candlestick Patterns")
