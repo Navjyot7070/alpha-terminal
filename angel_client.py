@@ -463,14 +463,61 @@ def fetch_angel_pcr() -> dict[str, float]:
         return {}
 
 
+DEFAULT_TG_CACHE_PATH = PROJECT_DIR / "telegram_sent_cache.json"
+
+
+def _load_tg_sent_keys(cache_path: Path = DEFAULT_TG_CACHE_PATH) -> list[str]:
+    if not cache_path.exists():
+        return []
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return [str(x) for x in data] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def has_sent_telegram_key(key: str, cache_path: Path = DEFAULT_TG_CACHE_PATH) -> bool:
+    """Return True if this Telegram alert key was already persisted as sent."""
+    return key in _load_tg_sent_keys(cache_path)
+
+
+def mark_telegram_key_sent(key: str, cache_path: Path = DEFAULT_TG_CACHE_PATH, max_items: int = 200) -> None:
+    """Persist a sent Telegram alert key so page reloads do not re-send duplicate alerts."""
+    keys = _load_tg_sent_keys(cache_path)
+    if key in keys:
+        return
+    keys.append(key)
+    keys = keys[-max_items:]
+    try:
+        cache_path.write_text(json.dumps(keys, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_LAST_TG_ERROR = ""
+
+
+def get_last_telegram_error() -> str:
+    """Return the last Telegram send error message (if any)."""
+    return _LAST_TG_ERROR
+
+
 def send_telegram_alert(message: str) -> bool:
     """Send a short trade summary message to the configured Telegram chat."""
+    global _LAST_TG_ERROR
     creds = load_telegram_credentials()
     if not all(creds.values()):
+        _LAST_TG_ERROR = "TELEGRAM_BOT_TOKEN किंवा TELEGRAM_CHAT_ID रिकामे आहे."
         return False
     try:
         url = f"https://api.telegram.org/bot{creds['bot_token']}/sendMessage"
         resp = requests.post(url, json={"chat_id": creds["chat_id"], "text": message}, timeout=6)
-        return resp.status_code == 200 and bool(resp.json().get("ok"))
-    except Exception:
+        data = resp.json() if resp.content else {}
+        if resp.status_code == 200 and bool(data.get("ok")):
+            _LAST_TG_ERROR = ""
+            return True
+        _LAST_TG_ERROR = str(data.get("description") or f"HTTP {resp.status_code}")
+        return False
+    except Exception as exc:
+        _LAST_TG_ERROR = str(exc)
         return False

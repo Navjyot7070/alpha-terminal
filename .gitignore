@@ -3,6 +3,7 @@
 angelone.env
 angel_scrip_cache.json
 paper_trades.json
+telegram_sent_cache.json
 logs/
 *.log
 __pycache__/

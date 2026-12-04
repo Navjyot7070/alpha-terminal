@@ -438,6 +438,91 @@ class TestAlfaTerminal(unittest.TestCase):
         finally:
             os.chdir(orig_cwd)
 
+    def test_paper_level_validation_live_ltp_sync_cost_and_tg_dedup(self):
+        import tempfile
+        from angel_client import has_sent_telegram_key, mark_telegram_key_sent
+        from tab_paper import validate_trade_levels
+
+        # 1) Manual paper trade side validation
+        self.assertTrue(validate_trade_levels("BUY", 100.0, 95.0, 110.0))
+        self.assertFalse(validate_trade_levels("SELL", 100.0, 95.0, 110.0))
+        self.assertTrue(validate_trade_levels("SELL", 100.0, 105.0, 90.0))
+        self.assertFalse(validate_trade_levels("BUY", 100.0, 100.0, 100.0))
+
+        # 2) Live LTP updates both ir['price'] and dr['price'] inside analyze_stock_both
+        df_5m = _make_intraday_df(days=2, bars_per_day=50, trend=0.4)
+        df_15m = df_5m.resample("15min").agg(
+            {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+        ).dropna()
+        df_daily = _make_daily_df(days=220, trend=0.5)
+        live_px = 1234.55
+        ir, dr = analyze_stock_both(
+            name="TestStock", ticker="TEST.NS", sector="IT",
+            df_5m_raw=df_5m, df_15m_raw=df_15m, df_daily_raw=df_daily,
+            nifty_daily_raw=df_daily, market_mood="BULLISH",
+            sector_change={"IT": 1.0}, news_score=0, news_text="Neutral",
+            news_items=[], session_status={"allow_new_intraday": True},
+            now_ist=datetime(2026, 12, 3, 11, 30, tzinfo=IST),
+            live_ltp=live_px,
+        )
+        self.assertEqual(ir["price"], live_px)
+        self.assertEqual(dr["price"], live_px)
+
+        # 3) Persistent Telegram alert dedup across reloads
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_p = Path(tmpdir) / "tg_cache.json"
+            k = "^NSEI|15m|BUY CALL|2026-12-03 11:30"
+            self.assertFalse(has_sent_telegram_key(k, cache_path=cache_p))
+            mark_telegram_key_sent(k, cache_path=cache_p)
+            self.assertTrue(has_sent_telegram_key(k, cache_path=cache_p))
+
+        # 4) Backtest deducts round-trip cost
+        rows = []
+        price = 1000.0
+        for d in pd.date_range("2026-12-01", periods=4, freq="B", tz=IST):
+            start = d.replace(hour=9, minute=15)
+            for i in range(75):
+                ts = start + pd.Timedelta(minutes=5 * i)
+                step = -0.7 if i < 15 else (0.85 if i % 3 != 0 and i < 45 else -0.3)
+                o, c = price, price + step
+                rows.append({"Datetime": ts, "Open": o, "High": max(o, c) + 0.9, "Low": min(o, c) - 0.8, "Close": c, "Volume": 22000 if 15 <= i < 45 else 10000})
+                price = c
+        bt_summary, _ = backtest_intraday_strategy(pd.DataFrame(rows).set_index("Datetime"), round_trip_cost_pct=0.08)
+        self.assertGreater(bt_summary["gross_pnl_pct"], bt_summary["net_pnl_pct"])
+
+    def test_us_market_impact_on_india_and_it_stocks(self):
+        from trading_engine import MACRO_MAP, compute_macro_and_mood
+
+        # Bullish US indices (S&P +1%, NASDAQ +1.5%, DOW +0.8%)
+        macro_daily = {}
+        for lbl in MACRO_MAP:
+            if lbl in {"S&P 500", "NASDAQ", "DOW"}:
+                macro_daily[lbl] = pd.DataFrame({"Close": [100.0, 101.2]})
+            else:
+                macro_daily[lbl] = pd.DataFrame({"Close": [100.0, 100.0]})
+        res_macro = compute_macro_and_mood(macro_daily, {"adj": 0, "mood": "तटस्थ"})
+        us_imp = res_macro["us_impact"]
+        self.assertEqual(us_imp["us_mood"], "BULLISH")
+        self.assertGreaterEqual(us_imp["us_score"], 3)
+        self.assertIn("US मार्केट सकारात्मक", us_imp["summary"])
+
+        # IT stock gets +1 score boost when NASDAQ surges
+        df_5m = _make_intraday_df(days=2, bars_per_day=50, trend=0.4)
+        df_15m = df_5m.resample("15min").agg(
+            {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+        ).dropna()
+        df_daily = _make_daily_df(days=220, trend=0.5)
+        now = datetime(2026, 12, 3, 11, 30, tzinfo=IST)
+        ir_base, _ = analyze_stock_both(
+            "Infosys", "INFY.NS", "IT", df_5m, df_15m, df_daily, df_daily,
+            "NEUTRAL", {"IT": 0.0}, 0, "Neutral", [], {"allow_new_intraday": True}, now_ist=now, nasdaq_chg=0.0
+        )
+        ir_nq, _ = analyze_stock_both(
+            "Infosys", "INFY.NS", "IT", df_5m, df_15m, df_daily, df_daily,
+            "NEUTRAL", {"IT": 0.0}, 0, "Neutral", [], {"allow_new_intraday": True}, now_ist=now, nasdaq_chg=1.5
+        )
+        self.assertEqual(ir_nq["score"], ir_base["score"] + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

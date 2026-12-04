@@ -232,11 +232,11 @@ def render_jarvis_scanner_header(is_live: bool, time_str: str, session_label: st
 
     <div>
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <span class="jarvis-title">ALPHA TERMINAL <span style="color:#00F0FF;">// V5</span></span>
+        <span class="jarvis-title">NAVJYOT TERMINAL <span style="color:#00F0FF;">// V5</span></span>
         <span style="font-family:'JetBrains Mono',monospace; font-size:0.64rem; font-weight:700;
                      padding:2px 7px; border-radius:4px; color:#00F0FF;
                      background:rgba(0,240,255,0.10); border:1px solid rgba(0,240,255,0.38);">
-          J.A.R.V.I.S. HUD
+          NAVJYOT GARAD • HUD
         </span>
       </div>
       <div class="jarvis-sub">
@@ -278,18 +278,21 @@ def render_live_chart_hud_strip(
         act_clr = "#4ADE80"
         act_bg = "rgba(34, 197, 94, 0.18)"
         act_bd = "rgba(34, 197, 94, 0.65)"
+        act_prefix = "🟢 "
         buy_style = "color:#4ADE80; font-weight:700; font-size:0.96rem;"
         buy_sub_clr = "#A7F3D0"
     elif tone == "bear":
         act_clr = "#FB7185"
         act_bg = "rgba(244, 63, 94, 0.18)"
         act_bd = "rgba(244, 63, 94, 0.65)"
+        act_prefix = "🔴 "
         buy_style = "color:#FB7185; font-weight:700; font-size:0.96rem;"
         buy_sub_clr = "#FECDD3"
     else:
         act_clr = "#94A3B8"
         act_bg = "rgba(148, 163, 184, 0.12)"
         act_bd = "rgba(148, 163, 184, 0.30)"
+        act_prefix = "⏳ "
         buy_style = "color:#64748B; font-weight:500; font-size:0.80rem;"
         buy_sub_clr = "#64748B"
 
@@ -302,7 +305,7 @@ def render_live_chart_hud_strip(
     liq_s = html.escape(str(hud_levels.get("liquidity_sub", "")))
     poi_t = html.escape(str(hud_levels.get("poi_text", "—")))
     poi_s = html.escape(str(hud_levels.get("poi_sub", "")))
-    act_l = html.escape(str(hud_levels.get("action_label", "WAIT")))
+    act_l = act_prefix + html.escape(str(hud_levels.get("action_label", "WAIT")))
     buy_t = html.escape(str(hud_levels.get("buy_text", "—")))
     buy_s = html.escape(str(hud_levels.get("buy_sub", "")))
     exit_t = html.escape(str(hud_levels.get("exit_text", "—")))

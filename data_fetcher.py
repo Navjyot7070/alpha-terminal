@@ -35,7 +35,7 @@ def _normalize_interval(interval: str) -> str:
     return _CANONICAL_INTERVAL.get(str(interval or "5m").strip().lower(), str(interval or "5m").strip().lower())
 
 
-@st.cache_data(ttl="2m", max_entries=20)
+@st.cache_data(ttl="60s", max_entries=20)
 def fetch_batch_ohlcv(
     tickers: tuple[str, ...],
     period: str,
@@ -47,18 +47,19 @@ def fetch_batch_ohlcv(
         return {}
     iv = _normalize_interval(interval)
     out: dict[str, pd.DataFrame] = {t: pd.DataFrame() for t in tickers}
+    yf_tickers = [t for t in tickers if not t.endswith("_FUT")]
     try:
         raw = yf.download(
-            list(tickers),
+            yf_tickers,
             period=period,
             interval=iv,
             group_by="ticker",
             progress=False,
             auto_adjust=False,
             threads=True,
-        )
+        ) if yf_tickers else None
         if raw is not None and not raw.empty:
-            for t in tickers:
+            for t in yf_tickers:
                 sub = extract_ticker_df(raw, t)
                 out[t] = normalize_ohlcv(sub, to_ist=to_ist)
     except Exception:

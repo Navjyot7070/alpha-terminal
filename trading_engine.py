@@ -426,17 +426,61 @@ def compute_macro_and_mood(
     score = 0
     reasons: list[str] = []
 
-    if macro["S&P 500"]["change"] > 0.3:
+    sp500_chg = float(macro["S&P 500"]["change"])
+    nasdaq_chg = float(macro["NASDAQ"]["change"])
+    dow_chg = float(macro["DOW"]["change"])
+    us_score = 0
+
+    if sp500_chg > 0.3:
         score += 2
+        us_score += 2
         reasons.append("US market सकारात्मक")
-    elif macro["S&P 500"]["change"] < -0.3:
+    elif sp500_chg < -0.3:
         score -= 2
+        us_score -= 2
         reasons.append("US market कमकुवत")
 
-    if macro["NASDAQ"]["change"] > 0.4:
+    if nasdaq_chg > 0.4:
         score += 1
-    elif macro["NASDAQ"]["change"] < -0.4:
+        us_score += 1
+    elif nasdaq_chg < -0.4:
         score -= 1
+        us_score -= 1
+
+    if dow_chg > 0.35:
+        score += 1
+        us_score += 1
+    elif dow_chg < -0.35:
+        score -= 1
+        us_score -= 1
+
+    if us_score >= 2:
+        us_mood = "BULLISH"
+        us_india_summary = (
+            f"🇺🇸 US मार्केट सकारात्मक (S&P {sp500_chg:+.2f}%, NASDAQ {nasdaq_chg:+.2f}%, DOW {dow_chg:+.2f}%) — "
+            "भारतातील Nifty व IT शेअर्सवर (TCS/Infosys) सकारात्मक परिणाम शक्य."
+        )
+    elif us_score <= -2:
+        us_mood = "BEARISH"
+        us_india_summary = (
+            f"🇺🇸 US मार्केट कमकुवत (S&P {sp500_chg:+.2f}%, NASDAQ {nasdaq_chg:+.2f}%, DOW {dow_chg:+.2f}%) — "
+            "भारतीय बाजारात सावधगिरी व IT/Global शेअर्सवर दबाव राहू शकतो."
+        )
+    else:
+        us_mood = "NEUTRAL"
+        us_india_summary = (
+            f"🇺🇸 US मार्केट सपाट/मिश्र (S&P {sp500_chg:+.2f}%, NASDAQ {nasdaq_chg:+.2f}%, DOW {dow_chg:+.2f}%) — "
+            "निर्णयासाठी घरगुती Nifty/Bank Nifty ट्रेंड व VIX मुख्य ठरतील."
+        )
+
+    us_impact = {
+        "us_score": us_score,
+        "us_mood": us_mood,
+        "sp500_chg": sp500_chg,
+        "nasdaq_chg": nasdaq_chg,
+        "dow_chg": dow_chg,
+        "summary": us_india_summary,
+    }
 
     if macro["NIFTY 50"]["change"] > 0.35:
         score += 2
@@ -505,6 +549,7 @@ def compute_macro_and_mood(
         "risk_level": risk,
         "market_text": text,
         "market_reasons": reasons,
+        "us_impact": us_impact,
     }
 
 
@@ -524,6 +569,20 @@ def suggest_option_strike(label: str, price: float, signal: str, vix_val: float)
     return f"{atm} PE (ATM) किंवा {itm} PE (ITM){iv_note}"
 
 
+def _inject_live_ltp(df_raw: pd.DataFrame, live_ltp: float) -> pd.DataFrame:
+    """Apply live LTP onto the latest candle before computing indicators/levels."""
+    if df_raw is None or df_raw.empty or live_ltp <= 0:
+        return df_raw
+    out = df_raw.copy()
+    last_idx = out.index[-1]
+    out.loc[last_idx, "Close"] = float(live_ltp)
+    if "High" in out.columns and live_ltp > sf(out.loc[last_idx, "High"]):
+        out.loc[last_idx, "High"] = float(live_ltp)
+    if "Low" in out.columns and live_ltp < sf(out.loc[last_idx, "Low"], float(live_ltp)):
+        out.loc[last_idx, "Low"] = float(live_ltp)
+    return out
+
+
 def analyze_index_intraday(
     label: str,
     df_5m_raw: pd.DataFrame,
@@ -532,11 +591,15 @@ def analyze_index_intraday(
     vix_val: float,
     session_status: dict,
     now_ist: datetime | None = None,
+    live_ltp: float = 0.0,
+    live_change: float | None = None,
 ) -> dict:
     """Analyze Nifty 50 or Bank Nifty with closed-candle check, MTF 15m, ADX, ORB15, and PDH/PDL."""
-    df_5m = add_intraday_indicators(df_5m_raw)
+    df_5m = add_intraday_indicators(_inject_live_ltp(df_5m_raw, live_ltp))
     df_15m = add_intraday_indicators(df_15m_raw)
-    daily_price, daily_chg = pct_change_from_daily_df(df_daily_raw)
+    daily_price, daily_chg = pct_change_from_daily_df(_inject_live_ltp(df_daily_raw, live_ltp))
+    if live_change is not None:
+        daily_chg = round(float(live_change), 2)
 
     if df_5m.empty or len(df_5m) < 25:
         p, _ = pct_change_from_daily_df(df_daily_raw)
@@ -741,11 +804,13 @@ def analyze_stock_both(
     news_items: list[dict],
     session_status: dict,
     now_ist: datetime | None = None,
+    live_ltp: float = 0.0,
+    nasdaq_chg: float = 0.0,
 ) -> tuple[dict, dict]:
     """Analyze Intraday (5m+15m, ADX, ORB/PDH, capped SL) and Delivery (RS, OBV, 52W, R:R)."""
-    df_intra = add_intraday_indicators(df_5m_raw)
+    df_intra = add_intraday_indicators(_inject_live_ltp(df_5m_raw, live_ltp))
     df_15m = add_intraday_indicators(df_15m_raw)
-    df_daily = add_daily_indicators(df_daily_raw)
+    df_daily = add_daily_indicators(_inject_live_ltp(df_daily_raw, live_ltp))
     df_nifty_d = normalize_ohlcv(nifty_daily_raw, to_ist=False)
 
     # --- INTRADAY ---
@@ -807,6 +872,14 @@ def analyze_stock_both(
         elif sec < -0.5:
             score -= 2
             why.append("क्षेत्र कमकुवत")
+
+        if sector == "IT":
+            if nasdaq_chg >= 0.8:
+                score += 1
+                why.append(f"NASDAQ तेजी ({nasdaq_chg:+.1f}%)")
+            elif nasdaq_chg <= -0.8:
+                score -= 1
+                why.append(f"NASDAQ दबाव ({nasdaq_chg:+.1f}%)")
 
         if price > vwap and c_price > vwap:
             score += 2
@@ -1146,17 +1219,20 @@ def backtest_intraday_strategy(
     df_5m_raw: pd.DataFrame,
     max_sl_pct: float = 0.015,
     adx_min: float = 18.0,
+    round_trip_cost_pct: float = 0.08,
 ) -> tuple[dict, pd.DataFrame]:
     """
     Walk-forward bar-by-bar intraday backtest over the fetched 5m dataset (no lookahead).
-    Enters 09:30-14:40 IST on EMA9/EMA20 + VWAP + RSI + ADX alignment, exits on SL/T1 or 15:15 square-off.
+    Enters 09:30-14:40 IST on EMA9/EMA20 + VWAP + RSI + ADX alignment, exits on SL/T2 or 15:15 square-off.
+    Deducts round_trip_cost_pct (default 0.08% for intraday brokerage, STT, taxes, and slippage).
     """
     df = add_intraday_indicators(df_5m_raw)
     if df.empty or len(df) < 35 or not isinstance(df.index, pd.DatetimeIndex):
         return {
             "total_trades": 0, "wins": 0, "losses": 0,
             "win_rate": 0.0, "profit_factor": 0.0,
-            "net_pnl_pct": 0.0, "max_drawdown_pct": 0.0,
+            "net_pnl_pct": 0.0, "gross_pnl_pct": 0.0, "cost_pct": round_trip_cost_pct,
+            "max_drawdown_pct": 0.0,
         }, pd.DataFrame()
 
     trades: list[dict] = []
@@ -1190,11 +1266,12 @@ def backtest_intraday_strategy(
                     exit_price, exit_reason = c, "EOD Square-off"
 
             if exit_price is not None:
-                pnl_pct = (
+                gross_pct = (
                     ((exit_price - pos["entry"]) / pos["entry"] * 100.0)
                     if pos["side"] == "BUY"
                     else ((pos["entry"] - exit_price) / pos["entry"] * 100.0)
                 )
+                net_pct = gross_pct - max(0.0, float(round_trip_cost_pct))
                 trades.append({
                     "Entry Time": pos["entry_time"].strftime("%d-%b %H:%M"),
                     "Exit Time": ts.strftime("%d-%b %H:%M"),
@@ -1202,7 +1279,8 @@ def backtest_intraday_strategy(
                     "Entry": round(pos["entry"], 2),
                     "Exit": round(exit_price, 2),
                     "Reason": exit_reason,
-                    "PnL %": round(pnl_pct, 2),
+                    "Gross %": round(gross_pct, 2),
+                    "PnL %": round(net_pct, 2),
                 })
                 pos = None
             continue
@@ -1235,7 +1313,8 @@ def backtest_intraday_strategy(
         return {
             "total_trades": 0, "wins": 0, "losses": 0,
             "win_rate": 0.0, "profit_factor": 0.0,
-            "net_pnl_pct": 0.0, "max_drawdown_pct": 0.0,
+            "net_pnl_pct": 0.0, "gross_pnl_pct": 0.0, "cost_pct": round_trip_cost_pct,
+            "max_drawdown_pct": 0.0,
         }, pd.DataFrame()
 
     tdf = pd.DataFrame(trades)
@@ -1257,7 +1336,9 @@ def backtest_intraday_strategy(
         "losses": losses,
         "win_rate": round(wins / total * 100.0, 1),
         "profit_factor": pf,
+        "gross_pnl_pct": round(float(tdf["Gross %"].sum()), 2),
         "net_pnl_pct": round(float(tdf["PnL %"].sum()), 2),
+        "cost_pct": round_trip_cost_pct,
         "max_drawdown_pct": max_dd,
     }
     return summary, tdf
@@ -1353,6 +1434,7 @@ def analyze_options_buyer_verdict(
     session_status: dict,
     now_ist: datetime | None = None,
     expiry_dt: datetime | None = None,
+    us_impact: dict | None = None,
 ) -> dict:
     """
     6-Pillar Option Buying Verdict combining:
@@ -1438,7 +1520,20 @@ def analyze_options_buyer_verdict(
     else:
         pcr_text = "PCR N/A"
 
-    total_score = news_pts + pat_pts + vol_pts + trend_pts + pcr_pts
+    # Pillar 7: US Market / Global Cue
+    us_pts = 0
+    us_status = "US डेटा N/A"
+    if us_impact:
+        us_sc = int(us_impact.get("us_score", 0))
+        sp_c = float(us_impact.get("sp500_chg", 0.0))
+        nq_c = float(us_impact.get("nasdaq_chg", 0.0))
+        if us_sc >= 2:
+            us_pts = 1
+        elif us_sc <= -2:
+            us_pts = -1
+        us_status = f"S&P {sp_c:+.1f}% | NQ {nq_c:+.1f}%"
+
+    total_score = news_pts + pat_pts + vol_pts + trend_pts + pcr_pts + us_pts
 
     # Pillar 6: Theta / Sideways / Timing Gate
     blocked_reason = ""
@@ -1488,6 +1583,8 @@ def analyze_options_buyer_verdict(
         {"name": "⚖️ PCR / VIX", "status": f"{pcr_text} | VIX {vix_val:.1f}", "pts": pcr_pts},
         {"name": "⏳ Theta Time Decay", "status": f"{theta_info['decay_risk']} (-₹{theta_info['theta_per_lot_hr']:,.0f}/तास)", "pts": 0 if not blocked_reason else -2},
     ]
+    if us_impact is not None:
+        pillars.insert(5, {"name": "🇺🇸 US मार्केट प्रभाव", "status": us_status, "pts": us_pts})
 
     return {
         "label": label,

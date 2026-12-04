@@ -1,0 +1,314 @@
+"""Tab 2: Interactive Candlestick Chart, Live SMC HUD, Telegram Alerts & 5-Day Backtest."""
+
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+
+from angel_client import (
+    get_last_telegram_error,
+    has_sent_telegram_key,
+    load_telegram_credentials,
+    mark_telegram_key_sent,
+    send_telegram_alert,
+)
+from charts import build_candlestick_echarts
+from data_fetcher import fetch_live_chart_ohlcv
+from hud_theme import render_live_chart_hud_strip
+from liquidity_scalping import (
+    analyze_liquidity_scalping,
+    format_smc_telegram_message,
+    summarize_live_chart_levels,
+)
+from trading_engine import backtest_intraday_strategy, sf
+
+
+def render_chart_tab(
+    *,
+    idf: pd.DataFrame,
+    nifty_data: dict,
+    bnifty_data: dict,
+    intra_5m_map: dict[str, pd.DataFrame],
+    intra_15m_map: dict[str, pd.DataFrame],
+) -> None:
+    """Render Tab 2: Live Candlestick Chart, SMC HUD, Marathi Telegram Alerts, and Backtest."""
+    st.subheader("Interactive Candlestick चार्ट (Zoom, Scroll व Live Candle)", anchor=False)
+    st.caption("माऊस व्हीलने Zoom करा, ड्रॅग करून Scroll करा किंवा तळाचा स्लायडर वापरा.")
+
+    instrument_options = ["NIFTY 50", "BANK NIFTY"] + idf["name"].tolist()
+    c_sel1, c_sel2, c_sel3, c_sel4, c_sel5, c_sel6 = st.columns(
+        [1.8, 0.9, 1.1, 0.75, 0.85, 0.85], vertical_alignment="bottom"
+    )
+    with c_sel1:
+        chosen_name = st.selectbox("चार्ट व Backtest साठी निवडा", instrument_options, key="chart_pick")
+    with c_sel2:
+        tf = st.segmented_control("Timeframe", ["1m", "5m", "15m"], default="5m", key="chart_tf") or "5m"
+    with c_sel3:
+        chart_refresh = st.segmented_control(
+            "Live चार्ट रिफ्रेश",
+            ["OFF", "15s", "30s", "60s"],
+            default="OFF",
+            key="chart_refresh",
+        )
+    with c_sel4:
+        show_pins = st.toggle("Pattern पिन", value=True, key="chart_pins")
+    with c_sel5:
+        show_smc = st.toggle("Liquidity SMC", value=True, key="chart_smc")
+    with c_sel6:
+        mobile_chart = st.toggle("Mobile चार्ट", value=False, key="chart_mobile")
+
+    if chosen_name == "NIFTY 50":
+        chosen_ticker = "^NSEI"
+        chosen_info = nifty_data
+    elif chosen_name == "BANK NIFTY":
+        chosen_ticker = "^NSEBANK"
+        chosen_info = bnifty_data
+    else:
+        row_sel = idf[idf["name"] == chosen_name].iloc[0]
+        chosen_ticker = str(row_sel["ticker"])
+        chosen_info = row_sel.to_dict()
+
+    chart_secs = (
+        15 if chart_refresh == "15s"
+        else (30 if chart_refresh == "30s" else (60 if chart_refresh == "60s" else None))
+    )
+
+    @st.fragment(run_every=chart_secs)
+    def render_live_chart_panel() -> None:
+        df_live, data_src = fetch_live_chart_ohlcv(chosen_ticker, interval=tf)
+        batch_df = (intra_15m_map if tf == "15m" else intra_5m_map).get(chosen_ticker, pd.DataFrame())
+        if df_live.empty or (tf == "15m" and len(df_live) < len(batch_df)):
+            if not batch_df.empty:
+                df_live = batch_df
+                data_src = "Batch Cache"
+
+        smc_analysis = None
+        if show_smc and not df_live.empty:
+            df_5m_src = df_live if tf == "5m" else intra_5m_map.get(chosen_ticker, pd.DataFrame())
+            df_15m_src = df_live if tf == "15m" else intra_15m_map.get(chosen_ticker, pd.DataFrame())
+            if tf != "5m" and (df_5m_src is None or df_5m_src.empty):
+                df_5m_src, _ = fetch_live_chart_ohlcv(chosen_ticker, interval="5m")
+            if tf != "15m" and (df_15m_src is None or df_15m_src.empty):
+                df_15m_src, _ = fetch_live_chart_ohlcv(chosen_ticker, interval="15m")
+            df_1m_src = df_live if tf == "1m" else None
+            smc_analysis = analyze_liquidity_scalping(
+                df_chart_raw=df_live,
+                df_5m_raw=df_5m_src,
+                df_15m_raw=df_15m_src,
+                df_1m_raw=df_1m_src,
+                timeframe=tf,
+            )
+
+        chart_title = (
+            f"{chosen_name} ({tf})"
+            if mobile_chart
+            else f"{chosen_name} ({tf}) [{data_src}] — EMA9 | EMA20 | VWAP"
+            + (" | SMC" if show_smc else "")
+        )
+        spec, live_ohlc = build_candlestick_echarts(
+            df_live,
+            title=chart_title,
+            entry=sf(chosen_info.get("entry")),
+            sl=sf(chosen_info.get("sl")),
+            t1=sf(chosen_info.get("t1")),
+            t2=sf(chosen_info.get("t2")),
+            pdh=sf(chosen_info.get("pdh")),
+            pdl=sf(chosen_info.get("pdl")),
+            show_pattern_pins=show_pins,
+            smc_analysis=smc_analysis,
+            compact_mobile=mobile_chart,
+        )
+
+        if spec is not None and live_ohlc:
+            pfx = "" if chosen_ticker.startswith("^") else "₹"
+            hud_levels = summarize_live_chart_levels(
+                smc_analysis=smc_analysis,
+                ltp=live_ohlc["close"],
+                prefix=pfx,
+            )
+            render_live_chart_hud_strip(
+                hud_levels=hud_levels,
+                instrument_name=chosen_name,
+                tf=tf,
+                ltp_str=f"{pfx}{live_ohlc['close']:,.2f}",
+                data_src=data_src,
+            )
+
+            st.echarts_chart(
+                spec,
+                height=390 if mobile_chart else 560,
+                key=f"echarts_{chosen_ticker}_{tf}_{'m' if mobile_chart else 'd'}",
+                alt=f"{chosen_name} {tf} interactive candlestick chart with zoom, scroll, EMA9, EMA20, VWAP, patterns and volume",
+            )
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric(
+                "चालू भाव (LTP)",
+                f"{pfx}{live_ohlc['close']:,.2f}",
+                delta=f"{live_ohlc['chg_pct']:+.2f}%",
+                border=True,
+                height="stretch",
+            )
+            m2.metric(
+                "Open / High / Low",
+                f"{pfx}{live_ohlc['open']:,.2f}",
+                delta=f"H: {live_ohlc['high']:,.1f} | L: {live_ohlc['low']:,.1f}",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            m3.metric(
+                "RSI / ADX",
+                f"{live_ohlc['rsi']} / {live_ohlc['adx']}",
+                delta=f"Pattern: {live_ohlc.get('latest_pattern', 'नाही')}",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            m4.metric(
+                "शेवटची कँडल",
+                live_ohlc["time"].replace(" IST", ""),
+                delta=f"Vol: {live_ohlc['volume']:,}",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+
+            if smc_analysis:
+                with st.container(border=True):
+                    tg_ready = all(load_telegram_credentials().values())
+                    tg_msg = format_smc_telegram_message(
+                        instrument_name=chosen_name,
+                        timeframe=tf,
+                        ltp=live_ohlc["close"],
+                        hud_levels=hud_levels,
+                        prefix=pfx,
+                    )
+                    smc_hdr1, smc_hdr2, smc_hdr3 = st.columns([2.2, 1.1, 1.1], vertical_alignment="center")
+                    smc_hdr1.markdown("#### 🎯 Liquidity Scalping Strategy (5-Step Live Chart Analysis)")
+                    auto_tg = smc_hdr2.toggle(
+                        "Auto Telegram (CALL/PUT)",
+                        value=False,
+                        key="smc_auto_tg",
+                        disabled=not tg_ready,
+                    )
+                    if smc_hdr3.button(
+                        "Telegram वर पाठवा",
+                        icon=":material/send:",
+                        width="stretch",
+                        key="smc_send_tg_btn",
+                        disabled=not tg_ready,
+                    ):
+                        ok_smc_tg = send_telegram_alert(tg_msg)
+                        err_smc_tg = get_last_telegram_error()
+                        st.toast(
+                            "मराठी SMC अलर्ट Telegram वर पाठवला!" if ok_smc_tg else f"Telegram त्रुटी: {err_smc_tg or 'पाठवता आला नाही'}",
+                            icon=":material/send:",
+                        )
+
+                    if tg_ready and auto_tg and hud_levels["action_label"] in {"BUY CALL", "BUY PUT"}:
+                        sent_keys = st.session_state.setdefault("sent_smc_tg_keys", set())
+                        confirm_ts = str(((smc_analysis.get("sweep") or {}).get("confirm_time")) or "")
+                        sig_key = f"{chosen_ticker}|{tf}|{hud_levels['action_label']}|{confirm_ts}"
+                        if sig_key not in sent_keys and not has_sent_telegram_key(sig_key):
+                            if send_telegram_alert(tg_msg):
+                                sent_keys.add(sig_key)
+                                mark_telegram_key_sent(sig_key)
+                                st.toast(
+                                    f"📩 {chosen_name}: {hud_levels['action_label']} @ {hud_levels['buy_text']} Telegram वर पाठवला!",
+                                    icon=":material/send:",
+                                )
+                    elif not tg_ready:
+                        st.caption(
+                            "📩 थेट मराठी Telegram अलर्टसाठी `.streamlit/secrets.toml` किंवा `angelone.env` मध्ये `TELEGRAM_BOT_TOKEN` व `TELEGRAM_CHAT_ID` ठेवा."
+                        )
+
+                    mtf = smc_analysis["mtf"]
+                    s_col1, s_col2, s_col3 = st.columns(3)
+                    with s_col1:
+                        st.badge(
+                            f"15m ट्रेंड: {mtf['trend_15m']}",
+                            color="green" if mtf["trend_15m"] == "BULLISH" else ("red" if mtf["trend_15m"] == "BEARISH" else "yellow"),
+                        )
+                    with s_col2:
+                        st.badge(
+                            f"5m ट्रेंड: {mtf['trend_5m']}",
+                            color="green" if mtf["trend_5m"] == "BULLISH" else ("red" if mtf["trend_5m"] == "BEARISH" else "yellow"),
+                        )
+                    with s_col3:
+                        st.badge(
+                            smc_analysis["status_label"],
+                            color=smc_analysis["status_color"],
+                        )
+
+                    setup = smc_analysis.get("setup")
+                    if setup:
+                        sm1, sm2, sm3, sm4, sm5 = st.columns(5)
+                        sm1.metric(f"Entry ({setup['side']})", f"{pfx}{setup['entry']:,.2f}", border=True, height="stretch")
+                        sm2.metric("Sweep Stop-Loss", f"{pfx}{setup['sl']:,.2f}", delta=f"Risk: {setup['risk']:,.2f}", delta_color="off", border=True, height="stretch")
+                        sm3.metric("1:2 (50% Book + BE)", f"{pfx}{setup['rr_1_2']:,.2f}", delta=f"BE: {pfx}{setup['break_even']:,.2f}", delta_color="off", border=True, height="stretch")
+                        sm4.metric("1:3 (50% Book + BE)", f"{pfx}{setup['rr_1_3']:,.2f}", border=True, height="stretch")
+                        sm5.metric(setup["target_label"], f"{pfx}{setup['target']:,.2f}", border=True, height="stretch")
+                        st.success(setup["management_rule"], title="Trade Management नियम")
+                    elif smc_analysis["status"] == "NO_TRADE_CONFLICT":
+                        st.error(mtf["reason"], title="NO TRADE / WAIT — MTF Alignment Conflict")
+                    elif smc_analysis["status"] == "NEAR_POI_ALERT":
+                        st.info(smc_analysis["status_label"], title="POI Alert — Sweep व Confirmation ची वाट पहा")
+                    else:
+                        st.warning(smc_analysis["status_label"], title="Waiting State")
+
+                    step_rows = [
+                        {
+                            "पायरी": st_item["step"],
+                            "स्थिती": (
+                                "✅ पूर्ण" if st_item["state"] == "done"
+                                else ("🔔 Alert" if st_item["state"] == "active"
+                                else ("🚫 बंद" if st_item["state"] == "blocked" else "⏳ प्रतीक्षा"))
+                            ),
+                            "तपशील": st_item["detail"],
+                        }
+                        for st_item in smc_analysis.get("steps", [])
+                    ]
+                    if step_rows:
+                        st.dataframe(
+                            pd.DataFrame(step_rows),
+                            hide_index=True,
+                            alt=f"{chosen_name} 5-step liquidity scalping checklist",
+                        )
+
+            pats = live_ohlc.get("recent_patterns", [])
+            st.markdown("#### 🕯️ अलीकडील Pro Candlestick Patterns")
+            if pats:
+                pat_df = pd.DataFrame(pats)[["time", "pattern", "bias", "price", "note"]]
+                pat_df.columns = ["वेळ", "Pattern", "दिशा", "भाव (₹)", "व्यावसायिक अर्थ"]
+                st.dataframe(
+                    pat_df,
+                    hide_index=True,
+                    alt=f"{chosen_name} recent professional candlestick patterns",
+                )
+            else:
+                st.caption("अलीकडच्या कँडल्समध्ये स्पष्ट Reversal/Momentum पॅटर्न दिसला नाही.")
+        else:
+            st.warning("या शेअरचा चार्ट डेटा उपलब्ध नाही.")
+
+    render_live_chart_panel()
+
+    st.divider()
+    st.subheader(f"5-दिवसांचा Intraday Strategy Backtest ({chosen_name} - 5m)", anchor=False)
+    st.caption(
+        "नियम: 09:30–14:40 दरम्यान EMA9/20 + VWAP + RSI + ADX(≥18) कन्फर्मेशनवर Entry, SL/T2 किंवा 15:15 EOD ला Exit "
+        "(अंदाजे 0.08% Brokerage + STT + Slippage वजावट धरून). ⚠️ 5 दिवसांचा डेटा मर्यादित नमुना असल्याने फक्त या Win Rate वरून मोठा ट्रेड घेऊ नका."
+    )
+    bt_summary, bt_trades = backtest_intraday_strategy(intra_5m_map.get(chosen_ticker, pd.DataFrame()))
+
+    b1, b2, b3, b4, b5 = st.columns(5)
+    b1.metric("एकूण ट्रेड", bt_summary["total_trades"], border=True, height="stretch")
+    b2.metric("Win Rate", f"{bt_summary['win_rate']}%", delta=f"{bt_summary['wins']}W / {bt_summary['losses']}L", delta_color="off", border=True, height="stretch")
+    b3.metric("Profit Factor", bt_summary["profit_factor"], border=True, height="stretch")
+    b4.metric("Net PnL % (After Cost)", f"{bt_summary['net_pnl_pct']:+.2f}%", border=True, height="stretch")
+    b5.metric("Max Drawdown", f"-{bt_summary['max_drawdown_pct']:.2f}%", border=True, height="stretch")
+
+    if not bt_trades.empty:
+        st.dataframe(bt_trades, hide_index=True, alt=f"{chosen_name} 5-day intraday backtest trade history")
+    else:
+        st.info("मागील 5 दिवसांत या निकषांवर कोणताही पूर्ण Intraday ट्रेड तयार झाला नाही.")

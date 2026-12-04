@@ -1210,25 +1210,25 @@ def format_smc_telegram_message(
     exit_s = str(hud_levels.get("exit_sub") or "")
 
     header = (
-        f"🎯 Alpha Terminal — Liquidity SMC ({timeframe})\n"
-        f"📌 {instrument_name} | चालू भाव (LTP): {prefix}{ltp:,.2f}\n"
+        f"⚡ Navjyot Terminal • Navjyot Garad\n"
+        f"📌 {instrument_name} ({timeframe}) | भाव: {prefix}{ltp:,.2f}\n"
         f"💧 Liquidity: {liq_t}" + (f" ({liq_s})" if liq_s else "") + "\n"
         f"📦 POI झोन: {poi_t}"
     )
 
     if act in {"BUY CALL", "BUY PUT"}:
-        icon = "🟢" if act == "BUY CALL" else "🔴"
+        big_sym = "🟢🟢🟢" if act == "BUY CALL" else "🔴🔴🔴"
         return (
+            f"{big_sym}  {act} @ {buy_t}  {big_sym}\n\n"
             f"{header}\n\n"
-            f"{icon} {act} @ {buy_t}\n"
             f"🏁 Exit (Target): {exit_t}\n"
             f"🛑 {exit_s}\n"
-            f"ℹ️ नियम: 1:2 वर 50% नफा बुक करून SL Break-Even वर आणा."
+            f"ℹ️ 1:2 ला 50% बुक करा व SL Break-Even वर आणा."
         )
 
     return (
+        f"⏳  प्रतीक्षा करा (WAIT)  ⏳\n\n"
         f"{header}\n\n"
-        f"⏳ स्थिती: प्रतीक्षा करा (WAIT — कन्फर्मेशन प्रलंबित)\n"
-        f"🔎 संभाव्य पातळी: {buy_s}\n"
+        f"🔎 {buy_s}\n"
         f"🏁 संभाव्य Exit: {exit_t} ({exit_s})"
     )

@@ -359,14 +359,18 @@ class TestLiquidityScalping(unittest.TestCase):
         self.assertFalse(spec_m["toolbox"]["show"])
         self.assertGreaterEqual(len(spec_m["series"][0]["markArea"]["data"]), 1)
 
-        # Marathi Telegram formatting for BUY CALL and WAIT states
+        # Marathi Telegram formatting for BUY CALL, BUY PUT, and WAIT states
         tg_buy = format_smc_telegram_message("NIFTY 50", "15m", float(df_5m_buy["Close"].iloc[-1]), hud_buy)
+        self.assertIn("Navjyot Terminal", tg_buy)
+        self.assertIn("Navjyot Garad", tg_buy)
+        self.assertIn("🟢🟢🟢", tg_buy)
         self.assertIn("BUY CALL @", tg_buy)
         self.assertIn("Liquidity:", tg_buy)
         self.assertIn("Exit (Target):", tg_buy)
         self.assertIn("POI झोन:", tg_buy)
 
         tg_wait = format_smc_telegram_message("NIFTY 50", "15m", float(df_5m_wait["Close"].iloc[-1]), hud_wait)
+        self.assertIn("Navjyot Garad", tg_wait)
         self.assertIn("प्रतीक्षा करा (WAIT", tg_wait)
         self.assertIn("संभाव्य Exit:", tg_wait)
 
@@ -401,6 +405,10 @@ class TestLiquidityScalping(unittest.TestCase):
         self.assertEqual(hud_sell["action_label"], "BUY PUT")
         self.assertEqual(hud_sell["action_tone"], "bear")
         self.assertIn("SL:", hud_sell["exit_sub"])
+
+        tg_put = format_smc_telegram_message("NIFTY 50", "15m", float(df_5m_bear["Close"].iloc[-1]), hud_sell)
+        self.assertIn("🔴🔴🔴", tg_put)
+        self.assertIn("BUY PUT @", tg_put)
 
 
 if __name__ == "__main__":
