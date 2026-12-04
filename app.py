@@ -332,9 +332,15 @@ def render_terminal_workspace() -> None:
                         else:
                             st.caption(f"🎟️ **सुचवलेला Strike:** `{vrd['strike_rec']}` | **Score:** `{vrd['total_score']:+d}`")
 
-                        st.markdown(
+                        has_setup = abs(sf(idx_d["entry"]) - sf(idx_d["sl"])) > 1e-6
+                        level_line = (
                             f"- 🎯 **Spot Entry:** `{idx_d['entry']:,.1f}` | 🛑 **SL:** `{idx_d['sl']:,.1f}` | 💰 **T1:** `{idx_d['t1']:,.1f}` | 🚀 **T2:** `{idx_d['t2']:,.1f}`\n"
-                            f"- ⏳ **Theta Decay ({th['expiry_str']}):** {th['theta_msg']} *(ATM ~₹{th['atm_est_premium']}, Delta {th['delta']})*"
+                            if has_setup
+                            else f"- 📊 **ORB 15m:** `{idx_d['orb_low']:,.1f}` – `{idx_d['orb_high']:,.1f}` | **PDH / PDL:** `{idx_d['pdh']:,.1f}` / `{idx_d['pdl']:,.1f}`\n"
+                        )
+                        st.markdown(
+                            level_line
+                            + f"- ⏳ **Theta Decay ({th['expiry_str']}):** {th['theta_msg']} *(ATM ~₹{th['atm_est_premium']}, Delta {th['delta']})*"
                         )
                         p_df = pd.DataFrame(vrd["pillars"])
                         p_df.columns = ["घटक (Pillar)", "स्थिती", "गुण"]

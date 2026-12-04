@@ -536,7 +536,7 @@ def analyze_index_intraday(
     """Analyze Nifty 50 or Bank Nifty with closed-candle check, MTF 15m, ADX, ORB15, and PDH/PDL."""
     df_5m = add_intraday_indicators(df_5m_raw)
     df_15m = add_intraday_indicators(df_15m_raw)
-    _, daily_chg = pct_change_from_daily_df(df_daily_raw)
+    daily_price, daily_chg = pct_change_from_daily_df(df_daily_raw)
 
     if df_5m.empty or len(df_5m) < 25:
         p, _ = pct_change_from_daily_df(df_daily_raw)
@@ -657,11 +657,14 @@ def analyze_index_intraday(
         entry = sl = t1 = t2 = round(price, 1)
 
     display_chg = levels["today_pct"] if session_status.get("is_live_market") and levels["today_pct"] != 0 else daily_chg
+    display_price = daily_price if (not session_status.get("is_live_market") and daily_price > 0) else price
+    if "WAIT" in signal:
+        entry = sl = t1 = t2 = round(display_price, 1)
     last_candle_str = last_ist.strftime("%d-%b %H:%M IST") if last_ist else "N/A"
 
     return {
         "label": label,
-        "price": round(price, 1),
+        "price": round(display_price, 1),
         "change": round(display_chg, 2),
         "signal": signal,
         "entry": round(entry, 1),
@@ -1433,7 +1436,7 @@ def analyze_options_buyer_verdict(
             pcr_pts -= 1
         pcr_text = f"PCR {pcr_val:.2f} ({'Bullish' if pcr_val >= 1.05 else ('Bearish' if pcr_val <= 0.80 else 'Neutral')})"
     else:
-        pcr_text = f"VIX {vix_val:.1f}" if vix_val > 0 else "तटस्थ"
+        pcr_text = "PCR N/A"
 
     total_score = news_pts + pat_pts + vol_pts + trend_pts + pcr_pts
 
