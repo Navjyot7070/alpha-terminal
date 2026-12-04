@@ -175,19 +175,38 @@ def build_candlestick_echarts(
             ])
 
         struct = smc_analysis.get("structure") or {}
-        for eq in (struct.get("eqh") or [])[-2:]:
+        eqh_list = (struct.get("eqh") or [])[-2:]
+        eql_list = (struct.get("eql") or [])[-2:]
+        for eq in eqh_list:
             mark_lines.append({
                 "yAxis": round(float(eq["price"]), 2),
                 "name": "EQH",
                 "lineStyle": {"color": "#F59E0B", "type": "dashed", "width": 1.1},
                 "label": {"formatter": f"EQH Liq {eq['price']:,.2f}", "position": "insideStartTop", "color": "#FCD34D"},
             })
-        for eq in (struct.get("eql") or [])[-2:]:
+        if not eqh_list and (struct.get("swing_highs") or []):
+            bsl = struct["swing_highs"][-1]
+            mark_lines.append({
+                "yAxis": round(float(bsl["price"]), 2),
+                "name": "BSL",
+                "lineStyle": {"color": "#F59E0B", "type": "dotted", "width": 1.1},
+                "label": {"formatter": f"BSL Liq {bsl['price']:,.2f}", "position": "insideStartTop", "color": "#FCD34D"},
+            })
+
+        for eq in eql_list:
             mark_lines.append({
                 "yAxis": round(float(eq["price"]), 2),
                 "name": "EQL",
                 "lineStyle": {"color": "#38BDF8", "type": "dashed", "width": 1.1},
                 "label": {"formatter": f"EQL Liq {eq['price']:,.2f}", "position": "insideStartBottom", "color": "#7DD3FC"},
+            })
+        if not eql_list and (struct.get("swing_lows") or []):
+            ssl = struct["swing_lows"][-1]
+            mark_lines.append({
+                "yAxis": round(float(ssl["price"]), 2),
+                "name": "SSL",
+                "lineStyle": {"color": "#38BDF8", "type": "dotted", "width": 1.1},
+                "label": {"formatter": f"SSL Liq {ssl['price']:,.2f}", "position": "insideStartBottom", "color": "#7DD3FC"},
             })
 
         if smc_setup:

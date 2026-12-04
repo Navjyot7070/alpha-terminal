@@ -86,6 +86,25 @@ def _detect_equal_levels(
     return pools
 
 
+_TF_ALIASES = {
+    "1m": "1m",
+    "1min": "1m",
+    "one_minute": "1m",
+    "5m": "5m",
+    "5min": "5m",
+    "five_minute": "5m",
+    "15m": "15m",
+    "15min": "15m",
+    "fifteen_minute": "15m",
+}
+
+
+def _normalize_timeframe(timeframe: str | None) -> str:
+    """Normalize timeframe keys ('15m', '15min', 'FIFTEEN_MINUTE', etc.) to canonical '1m'/'5m'/'15m'."""
+    key = str(timeframe or "5m").strip().lower()
+    return _TF_ALIASES.get(key, "5m")
+
+
 def analyze_timeframe_structure(
     df_raw: pd.DataFrame,
     swing_left: int = 2,
@@ -93,10 +112,11 @@ def analyze_timeframe_structure(
 ) -> dict:
     """
     Analyze market structure (HH/HL vs LH/LL and BOS) for a single timeframe.
+    Handles shorter/sparser datasets gracefully without silent empty skips.
     Returns trend ('BULLISH'|'BEARISH'|'NEUTRAL'), swings, equal levels, and BOS events.
     """
     df = normalize_ohlcv(df_raw, to_ist=True)
-    if df.empty or len(df) < 12:
+    if df.empty or len(df) < 5:
         return {
             "trend": "NEUTRAL",
             "reason": "पर्याप्त कँडल्स उपलब्ध नाहीत",
@@ -108,10 +128,22 @@ def analyze_timeframe_structure(
             "atr": 0.0,
         }
 
-    atr_series = compute_atr(df, 14)
-    atr = max(sf(atr_series.iloc[-1], 0.0), float(df["Close"].iloc[-1]) * 0.001)
+    atr_period = min(14, max(2, len(df) - 1))
+    atr_series = compute_atr(df, atr_period)
+    mean_range = float((df["High"] - df["Low"]).mean()) if len(df) > 0 else 0.0
+    atr = max(sf(atr_series.iloc[-1], 0.0), mean_range * 0.5, float(df["Close"].iloc[-1]) * 0.001)
 
-    swing_highs, swing_lows = _detect_swings(df, left=swing_left, right=swing_right)
+    eff_left = 1 if len(df) < 12 else swing_left
+    eff_right = 1 if len(df) < 12 else swing_right
+    swing_highs, swing_lows = _detect_swings(df, left=eff_left, right=eff_right)
+    if (len(swing_highs) < 2 or len(swing_lows) < 2) and (eff_left > 1 or eff_right > 1):
+        fb_sh, fb_sl = _detect_swings(df, left=1, right=1)
+        if len(fb_sh) > len(swing_highs):
+            swing_highs = fb_sh
+        if len(fb_sl) > len(swing_lows):
+            swing_lows = fb_sl
+        eff_right = 1
+
     eqh = _detect_equal_levels(swing_highs, atr, "EQH")
     eql = _detect_equal_levels(swing_lows, atr, "EQL")
 
@@ -126,10 +158,10 @@ def analyze_timeframe_structure(
     active_sl: dict | None = None
 
     for i in range(len(df)):
-        while sh_ptr < len(swing_highs) and swing_highs[sh_ptr]["idx"] < i - swing_right:
+        while sh_ptr < len(swing_highs) and swing_highs[sh_ptr]["idx"] < i - eff_right:
             active_sh = swing_highs[sh_ptr]
             sh_ptr += 1
-        while sl_ptr < len(swing_lows) and swing_lows[sl_ptr]["idx"] < i - swing_right:
+        while sl_ptr < len(swing_lows) and swing_lows[sl_ptr]["idx"] < i - eff_right:
             active_sl = swing_lows[sl_ptr]
             sl_ptr += 1
 
@@ -200,67 +232,96 @@ def analyze_timeframe_structure(
     }
 
 
+def _leg_from_bos(
+    df: pd.DataFrame,
+    structure: dict,
+    bias: str,
+    bos: dict,
+) -> tuple[int, int, dict]:
+    """Compute (leg_start_idx, leg_end_idx, bos) for a specific BOS event."""
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    bos_idx = int(bos["idx"])
+    origin_idx = int(bos["origin_swing_idx"])
+
+    if bias == "BULLISH":
+        seg_start = max(0, min(origin_idx, bos_idx))
+        rel_low = int(np.argmin(lows[seg_start : bos_idx + 1]))
+        leg_start = seg_start + rel_low
+        post_sh = [s for s in structure.get("swing_highs", []) if s["idx"] >= bos_idx]
+        if post_sh:
+            leg_end = max(post_sh, key=lambda x: x["price"])["idx"]
+        else:
+            leg_end = bos_idx + int(np.argmax(highs[bos_idx:]))
+        return leg_start, min(len(df) - 1, max(leg_start + 1, leg_end)), bos
+
+    seg_start = max(0, min(origin_idx, bos_idx))
+    rel_high = int(np.argmax(highs[seg_start : bos_idx + 1]))
+    leg_start = seg_start + rel_high
+    post_sl = [s for s in structure.get("swing_lows", []) if s["idx"] >= bos_idx]
+    if post_sl:
+        leg_end = min(post_sl, key=lambda x: x["price"])["idx"]
+    else:
+        leg_end = bos_idx + int(np.argmin(lows[bos_idx:]))
+    return leg_start, min(len(df) - 1, max(leg_start + 1, leg_end)), bos
+
+
+def _find_impulse_legs(
+    df: pd.DataFrame,
+    structure: dict,
+    bias: str,
+) -> list[tuple[int, int, dict | None]]:
+    """
+    Build ordered candidate impulse legs (latest BOS first, then prior BOS legs, then recent swing/window)
+    so 15m charts still detect active unmitigated POIs even if the newest BOS leg is only 1-2 bars wide.
+    """
+    n = len(df)
+    if n < 5:
+        return [(0, max(0, n - 1), None)]
+
+    legs: list[tuple[int, int, dict | None]] = []
+    seen_ranges: set[tuple[int, int]] = set()
+
+    bos_list = [b for b in structure.get("bos_events", []) if b["bias"] == bias]
+    for bos in reversed(bos_list[-3:]):
+        ls, le, b_ref = _leg_from_bos(df, structure, bias, bos)
+        if (ls, le) not in seen_ranges:
+            seen_ranges.add((ls, le))
+            legs.append((ls, le, b_ref))
+
+    shs = structure.get("swing_highs", [])
+    sls = structure.get("swing_lows", [])
+    latest_bos = bos_list[-1] if bos_list else None
+    if bias == "BULLISH" and sls and shs:
+        ls = sls[-1]["idx"]
+        later_sh = [s for s in shs if s["idx"] > ls]
+        le = later_sh[-1]["idx"] if later_sh else n - 1
+        le = min(n - 1, max(ls + 1, le))
+        if (ls, le) not in seen_ranges:
+            seen_ranges.add((ls, le))
+            legs.append((ls, le, latest_bos))
+    elif bias == "BEARISH" and shs and sls:
+        ls = shs[-1]["idx"]
+        later_sl = [s for s in sls if s["idx"] > ls]
+        le = later_sl[-1]["idx"] if later_sl else n - 1
+        le = min(n - 1, max(ls + 1, le))
+        if (ls, le) not in seen_ranges:
+            seen_ranges.add((ls, le))
+            legs.append((ls, le, latest_bos))
+
+    fb_start, fb_end = max(0, n - 45), n - 1
+    if (fb_start, fb_end) not in seen_ranges:
+        legs.append((fb_start, fb_end, latest_bos))
+    return legs
+
+
 def _find_impulse_leg(
     df: pd.DataFrame,
     structure: dict,
     bias: str,
 ) -> tuple[int, int, dict | None]:
-    """
-    Find the impulse leg between Last Swing Low -> Post-BOS Swing High (for BULLISH)
-    or Last Swing High -> Post-BOS Swing Low (for BEARISH).
-    Returns (leg_start_idx, leg_end_idx, bos_event_or_None).
-    """
-    n = len(df)
-    if n < 6:
-        return 0, max(0, n - 1), None
-
-    highs = df["High"].to_numpy(dtype=float)
-    lows = df["Low"].to_numpy(dtype=float)
-    bos_list = [b for b in structure.get("bos_events", []) if b["bias"] == bias]
-
-    if bos_list:
-        bos = bos_list[-1]
-        bos_idx = int(bos["idx"])
-        origin_idx = int(bos["origin_swing_idx"])
-
-        if bias == "BULLISH":
-            # Refine leg_start to actual lowest low around/after origin up to BOS
-            seg_start = max(0, origin_idx)
-            rel_low = int(np.argmin(lows[seg_start : bos_idx + 1]))
-            leg_start = seg_start + rel_low
-            # Post-BOS Swing High: peak after BOS (prefer confirmed swing high after BOS, else highest high after BOS)
-            post_sh = [s for s in structure.get("swing_highs", []) if s["idx"] >= bos_idx]
-            if post_sh:
-                leg_end = max(post_sh, key=lambda x: x["price"])["idx"]
-            else:
-                leg_end = bos_idx + int(np.argmax(highs[bos_idx:]))
-            return leg_start, max(leg_start + 1, leg_end), bos
-
-        seg_start = max(0, origin_idx)
-        rel_high = int(np.argmax(highs[seg_start : bos_idx + 1]))
-        leg_start = seg_start + rel_high
-        post_sl = [s for s in structure.get("swing_lows", []) if s["idx"] >= bos_idx]
-        if post_sl:
-            leg_end = min(post_sl, key=lambda x: x["price"])["idx"]
-        else:
-            leg_end = bos_idx + int(np.argmin(lows[bos_idx:]))
-        return leg_start, max(leg_start + 1, leg_end), bos
-
-    # Fallback when no explicit BOS was captured in window: use last major swing range
-    shs = structure.get("swing_highs", [])
-    sls = structure.get("swing_lows", [])
-    if bias == "BULLISH" and sls and shs:
-        leg_start = sls[-1]["idx"]
-        later_sh = [s for s in shs if s["idx"] > leg_start]
-        leg_end = later_sh[-1]["idx"] if later_sh else n - 1
-        return leg_start, max(leg_start + 1, leg_end), None
-    if bias == "BEARISH" and shs and sls:
-        leg_start = shs[-1]["idx"]
-        later_sl = [s for s in sls if s["idx"] > leg_start]
-        leg_end = later_sl[-1]["idx"] if later_sl else n - 1
-        return leg_start, max(leg_start + 1, leg_end), None
-
-    return max(0, n - 30), n - 1, None
+    """Return the primary impulse leg (Last Swing -> Post-BOS Swing)."""
+    return _find_impulse_legs(df, structure, bias)[0]
 
 
 def detect_order_blocks_and_fvg(
@@ -274,7 +335,7 @@ def detect_order_blocks_and_fvg(
     Detect active Order Blocks (OB) and Fair Value Gaps (FVG) inside the impulse leg.
     """
     n = len(df)
-    if n < 5 or leg_end_idx <= leg_start_idx:
+    if n < 4 or leg_end_idx <= leg_start_idx:
         return [], []
 
     opens = df["Open"].to_numpy(dtype=float)
@@ -290,10 +351,14 @@ def detect_order_blocks_and_fvg(
     obs: list[dict] = []
     fvgs: list[dict] = []
 
-    # Fair Value Gaps (3-candle imbalance)
+    # Fair Value Gaps (3-candle imbalance, including gap-open candles)
     for i in range(max(2, scan_start + 2), scan_end + 1):
         if bias == "BULLISH":
-            if lows[i] > highs[i - 2] and (lows[i] - highs[i - 2]) >= min_gap and closes[i - 1] > opens[i - 1]:
+            if (
+                lows[i] > highs[i - 2]
+                and (lows[i] - highs[i - 2]) >= min_gap
+                and (closes[i - 1] > opens[i - 1] or closes[i] > opens[i])
+            ):
                 z_low = round(float(highs[i - 2]), 2)
                 z_high = round(float(lows[i]), 2)
                 # Keep if not decisively closed below after formation (excluding last 3 bars so sweep stays valid)
@@ -311,7 +376,11 @@ def detect_order_blocks_and_fvg(
                         "high": z_high,
                     })
         else:
-            if highs[i] < lows[i - 2] and (lows[i - 2] - highs[i]) >= min_gap and closes[i - 1] < opens[i - 1]:
+            if (
+                highs[i] < lows[i - 2]
+                and (lows[i - 2] - highs[i]) >= min_gap
+                and (closes[i - 1] < opens[i - 1] or closes[i] < opens[i])
+            ):
                 z_low = round(float(highs[i]), 2)
                 z_high = round(float(lows[i - 2]), 2)
                 invalidated = any(
@@ -328,48 +397,52 @@ def detect_order_blocks_and_fvg(
                         "high": z_high,
                     })
 
-    # Order Blocks (last opposite candle before impulsive displacement)
-    for i in range(scan_start, max(scan_start, scan_end - 1)):
-        o_i, h_i, l_i, c_i = opens[i], highs[i], lows[i], closes[i]
-        if bias == "BULLISH":
-            if c_i < o_i:
-                # Displacement: next 1-2 candles close strongly above OB high
-                nxt_close = max(closes[i + 1], closes[min(i + 2, scan_end)])
-                if nxt_close > h_i and (nxt_close - c_i) >= atr * 0.5:
-                    z_low = round(float(l_i), 2)
-                    z_high = round(float(h_i), 2)
-                    invalidated = any(
-                        closes[k] < z_low - atr * 0.25
-                        for k in range(i + 2, max(i + 2, n - 3))
-                    )
-                    if not invalidated:
-                        obs.append({
-                            "kind": "OB",
-                            "bias": bias,
-                            "idx": i,
-                            "time": idx_labels[i],
-                            "low": z_low,
-                            "high": z_high,
-                        })
-        else:
-            if c_i > o_i:
-                nxt_close = min(closes[i + 1], closes[min(i + 2, scan_end)])
-                if nxt_close < l_i and (c_i - nxt_close) >= atr * 0.5:
-                    z_low = round(float(l_i), 2)
-                    z_high = round(float(h_i), 2)
-                    invalidated = any(
-                        closes[k] > z_high + atr * 0.25
-                        for k in range(i + 2, max(i + 2, n - 3))
-                    )
-                    if not invalidated:
-                        obs.append({
-                            "kind": "OB",
-                            "bias": bias,
-                            "idx": i,
-                            "time": idx_labels[i],
-                            "low": z_low,
-                            "high": z_high,
-                        })
+    # Order Blocks (last opposite candle before impulsive displacement; relax threshold if none at 0.5*ATR)
+    for disp_mult in (0.5, 0.3):
+        if obs:
+            break
+        for i in range(scan_start, max(scan_start, scan_end)):
+            if i + 1 > scan_end:
+                break
+            o_i, h_i, l_i, c_i = opens[i], highs[i], lows[i], closes[i]
+            if bias == "BULLISH":
+                if c_i < o_i:
+                    nxt_close = max(closes[i + 1], closes[min(i + 2, scan_end)])
+                    if nxt_close > h_i and (nxt_close - c_i) >= atr * disp_mult:
+                        z_low = round(float(l_i), 2)
+                        z_high = round(float(h_i), 2)
+                        invalidated = any(
+                            closes[k] < z_low - atr * 0.25
+                            for k in range(i + 2, max(i + 2, n - 3))
+                        )
+                        if not invalidated:
+                            obs.append({
+                                "kind": "OB",
+                                "bias": bias,
+                                "idx": i,
+                                "time": idx_labels[i],
+                                "low": z_low,
+                                "high": z_high,
+                            })
+            else:
+                if c_i > o_i:
+                    nxt_close = min(closes[i + 1], closes[min(i + 2, scan_end)])
+                    if nxt_close < l_i and (c_i - nxt_close) >= atr * disp_mult:
+                        z_low = round(float(l_i), 2)
+                        z_high = round(float(h_i), 2)
+                        invalidated = any(
+                            closes[k] > z_high + atr * 0.25
+                            for k in range(i + 2, max(i + 2, n - 3))
+                        )
+                        if not invalidated:
+                            obs.append({
+                                "kind": "OB",
+                                "bias": bias,
+                                "idx": i,
+                                "time": idx_labels[i],
+                                "low": z_low,
+                                "high": z_high,
+                            })
 
     # Keep the freshest/most relevant OBs (closest to origin/latest displacement)
     return obs[-3:], fvgs[-3:]
@@ -489,12 +562,13 @@ def _detect_liquidity_sweep_and_confirmation(
     atr: float,
     leg_end_idx: int,
     df_1m_raw: pd.DataFrame | None = None,
+    sweep_lookback: int = 8,
 ) -> dict | None:
     """
     Step 4: Detect wick liquidity sweep of prior swing/POI level + opposite confirmation close.
     """
     n = len(df)
-    if n < 6 or not poi_zones:
+    if n < 5 or not poi_zones:
         return None
 
     opens = df["Open"].to_numpy(dtype=float)
@@ -503,15 +577,19 @@ def _detect_liquidity_sweep_and_confirmation(
     closes = df["Close"].to_numpy(dtype=float)
     idx_labels = list(df.index)
 
-    # Scan only the last 6 bars (and strictly after the impulse leg peak so we catch the pullback)
-    start_scan = max(1, leg_end_idx + 1, n - 6)
-    if start_scan >= n:
-        return None
+    # Scan recent bars after the impulse leg peak (or after POI formation when peak is at latest bar)
+    if leg_end_idx < n - 1:
+        base_start = max(1, leg_end_idx + 1, n - sweep_lookback)
+    else:
+        base_start = max(1, n - sweep_lookback)
 
     swings = structure["swing_lows"] if bias == "BULLISH" else structure["swing_highs"]
     eq_pools = structure["eql"] if bias == "BULLISH" else structure["eqh"]
 
     for poi in poi_zones:
+        start_scan = max(base_start, int(poi.get("idx", 0)) + 2)
+        if start_scan >= n:
+            continue
         # Candidate sweep levels: POI boundary plus any nearby swing low/high or EQL/EQH
         tol = max(atr * 0.8, (poi["high"] - poi["low"]) * 0.5)
         if bias == "BULLISH":
@@ -706,18 +784,24 @@ def analyze_liquidity_scalping(
     df_15m_raw: pd.DataFrame,
     df_1m_raw: pd.DataFrame | None = None,
     max_bars: int = 240,
+    timeframe: str = "5m",
 ) -> dict:
     """
     Run the complete 5-Step SMC Liquidity Scalping analysis for live chart overlays.
+    Supports '1m', '5m', and '15m' (including '15min'/'FIFTEEN_MINUTE' aliases) and handles shorter datasets safely.
     Returns status, MTF alignment, BOS/Swing structure, POI zones, Sweep, and Trade Management levels.
     """
+    tf_norm = _normalize_timeframe(timeframe)
     df_chart = normalize_ohlcv(df_chart_raw, to_ist=True)
     if not df_chart.empty:
-        df_chart = df_chart.tail(max_bars).copy()
+        df_chart = df_chart.tail(max(60, int(max_bars))).copy()
 
     # Step 1: Multi-Timeframe Alignment (15m + 5m)
     s15 = analyze_timeframe_structure(df_15m_raw, swing_left=2, swing_right=2)
     s5 = analyze_timeframe_structure(df_5m_raw, swing_left=2, swing_right=2)
+
+    df_5m_norm = normalize_ohlcv(df_5m_raw, to_ist=True)
+    df_15m_norm = normalize_ohlcv(df_15m_raw, to_ist=True)
 
     t15 = s15["trend"]
     t5 = s5["trend"]
@@ -726,6 +810,14 @@ def analyze_liquidity_scalping(
 
     if aligned:
         mtf_reason = f"15m ({t15}) आणि 5m ({t5}) दोन्ही एकाच दिशेला Align आहेत"
+    elif tf_norm == "15m" and len(df_5m_norm) < 5 and t15 in {"BULLISH", "BEARISH"}:
+        aligned = True
+        bias = t15
+        mtf_reason = f"15m ({t15}) स्पष्ट ट्रेंडवर विश्लेषण (5m बॅच डेटा उपलब्ध नाही)"
+    elif tf_norm == "5m" and len(df_15m_norm) < 5 and t5 in {"BULLISH", "BEARISH"}:
+        aligned = True
+        bias = t5
+        mtf_reason = f"5m ({t5}) स्पष्ट ट्रेंडवर विश्लेषण (15m बॅच डेटा उपलब्ध नाही)"
     elif t15 == "NEUTRAL" or t5 == "NEUTRAL":
         mtf_reason = f"15m: {t15} | 5m: {t5} — दोन्ही timeframes वर स्पष्ट ट्रेंड नाही (NO TRADE / WAIT)"
     else:
@@ -739,6 +831,7 @@ def analyze_liquidity_scalping(
         "aligned": aligned,
         "bias": bias,
         "reason": mtf_reason,
+        "timeframe": tf_norm,
     }
 
     if df_chart.empty:
@@ -751,12 +844,14 @@ def analyze_liquidity_scalping(
             "poi_zones": [],
             "sweep": None,
             "setup": None,
+            "active_bos": None,
             "steps": [],
         }
 
     chart_struct = analyze_timeframe_structure(df_chart, swing_left=2, swing_right=2)
     atr = float(chart_struct["atr"] or 1.0)
     ltp = sf(df_chart["Close"].iloc[-1])
+    latest_bos = chart_struct["bos_events"][-1] if chart_struct.get("bos_events") else None
 
     if not aligned:
         steps = [
@@ -775,14 +870,48 @@ def analyze_liquidity_scalping(
             "poi_zones": [],
             "sweep": None,
             "setup": None,
+            "active_bos": latest_bos,
             "steps": steps,
         }
 
-    # Step 2: POI Zones (Order Block + FVG) in Last Swing -> Post-BOS Swing range
-    leg_start, leg_end, active_bos = _find_impulse_leg(df_chart, chart_struct, bias)
-    obs, fvgs = detect_order_blocks_and_fvg(df_chart, leg_start, leg_end, bias, atr)
+    # Step 2: POI Zones (Order Block + FVG) across primary & prior BOS impulse legs
     eq_for_poi = chart_struct["eql"] if bias == "BULLISH" else chart_struct["eqh"]
-    poi_zones = build_poi_zones(obs, fvgs, eq_for_poi, atr, bias)
+    poi_zones: list[dict] = []
+    leg_start, leg_end, active_bos = _find_impulse_leg(df_chart, chart_struct, bias)
+
+    for cand_start, cand_end, cand_bos in _find_impulse_legs(df_chart, chart_struct, bias):
+        obs, fvgs = detect_order_blocks_and_fvg(df_chart, cand_start, cand_end, bias, atr)
+        cand_pois = build_poi_zones(obs, fvgs, eq_for_poi, atr, bias)
+        if cand_pois:
+            poi_zones = cand_pois
+            leg_start, leg_end, active_bos = cand_start, cand_end, cand_bos
+            break
+
+    # Fallback: on shorter 15m charts with clear trend/BOS but no standard 2-bar OB/FVG, mark origin swing candle if unmitigated
+    if not poi_zones and len(df_chart) >= 5 and 0 <= leg_start < len(df_chart):
+        closes_arr = df_chart["Close"].to_numpy(dtype=float)
+        z_low = round(float(df_chart["Low"].iloc[leg_start]), 2)
+        z_high = round(float(df_chart["High"].iloc[leg_start]), 2)
+        invalidated = (
+            any(closes_arr[k] < z_low - atr * 0.25 for k in range(leg_start + 1, max(leg_start + 1, len(df_chart) - 3)))
+            if bias == "BULLISH"
+            else any(closes_arr[k] > z_high + atr * 0.25 for k in range(leg_start + 1, max(leg_start + 1, len(df_chart) - 3)))
+        )
+        if not invalidated and z_high > z_low:
+            poi_zones = [{
+                "zone_type": "OB",
+                "bias": bias,
+                "is_high_prob": False,
+                "has_liquidity": False,
+                "idx": leg_start,
+                "time": df_chart.index[leg_start],
+                "low": z_low,
+                "high": z_high,
+                "label": f"{'Bullish' if bias == 'BULLISH' else 'Bearish'} Origin POI",
+            }]
+
+    if active_bos is None:
+        active_bos = latest_bos
 
     if not poi_zones:
         steps = [
@@ -801,6 +930,7 @@ def analyze_liquidity_scalping(
             "poi_zones": [],
             "sweep": None,
             "setup": None,
+            "active_bos": active_bos,
             "steps": steps,
         }
 
@@ -819,6 +949,7 @@ def analyze_liquidity_scalping(
         atr=atr,
         leg_end_idx=leg_end,
         df_1m_raw=df_1m_raw,
+        sweep_lookback=10 if tf_norm == "15m" else 8,
     )
 
     if sweep is not None:

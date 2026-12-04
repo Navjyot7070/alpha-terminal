@@ -155,7 +155,7 @@ def render_terminal_workspace() -> None:
     with st.spinner("वेगाने Nifty + शेअर्स + सेक्टर + बातम्या तपासत आहे..."):
         daily_map = fetch_batch_ohlcv(all_daily_tickers, period="1y", interval="1d", to_ist=False)
         intra_5m_map = fetch_batch_ohlcv(all_5m_tickers, period="5d", interval="5m", to_ist=True)
-        intra_15m_map = fetch_batch_ohlcv(all_15m_tickers, period="15d", interval="15m", to_ist=True)
+        intra_15m_map = fetch_batch_ohlcv(all_15m_tickers, period="1mo", interval="15m", to_ist=True)
         angel_quotes = get_cached_angel_quotes(
             tuple(dict.fromkeys(("^NSEI", "^NSEBANK", "^INDIAVIX") + sector_tickers + stock_tickers))
         )
@@ -590,20 +590,27 @@ def render_terminal_workspace() -> None:
             @st.fragment(run_every=chart_secs)
             def render_live_chart_panel() -> None:
                 df_live, data_src = fetch_live_chart_ohlcv(chosen_ticker, interval=tf)
-                if df_live.empty:
-                    df_live = (intra_15m_map if tf == "15m" else intra_5m_map).get(chosen_ticker, pd.DataFrame())
-                    data_src = "Batch Cache"
+                batch_df = (intra_15m_map if tf == "15m" else intra_5m_map).get(chosen_ticker, pd.DataFrame())
+                if df_live.empty or (tf == "15m" and len(df_live) < len(batch_df)):
+                    if not batch_df.empty:
+                        df_live = batch_df
+                        data_src = "Batch Cache"
 
                 smc_analysis = None
                 if show_smc and not df_live.empty:
                     df_5m_src = df_live if tf == "5m" else intra_5m_map.get(chosen_ticker, pd.DataFrame())
                     df_15m_src = df_live if tf == "15m" else intra_15m_map.get(chosen_ticker, pd.DataFrame())
+                    if tf != "5m" and (df_5m_src is None or df_5m_src.empty):
+                        df_5m_src, _ = fetch_live_chart_ohlcv(chosen_ticker, interval="5m")
+                    if tf != "15m" and (df_15m_src is None or df_15m_src.empty):
+                        df_15m_src, _ = fetch_live_chart_ohlcv(chosen_ticker, interval="15m")
                     df_1m_src = df_live if tf == "1m" else None
                     smc_analysis = analyze_liquidity_scalping(
                         df_chart_raw=df_live,
                         df_5m_raw=df_5m_src,
                         df_15m_raw=df_15m_src,
                         df_1m_raw=df_1m_src,
+                        timeframe=tf,
                     )
 
                 spec, live_ohlc = build_candlestick_echarts(

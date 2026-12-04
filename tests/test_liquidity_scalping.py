@@ -15,6 +15,7 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
+from angel_client import resolve_angel_interval  # noqa: E402
 from charts import build_candlestick_echarts  # noqa: E402
 from liquidity_scalping import analyze_liquidity_scalping, analyze_timeframe_structure  # noqa: E402
 from trading_engine import IST  # noqa: E402
@@ -244,6 +245,82 @@ class TestLiquidityScalping(unittest.TestCase):
                 at.run()
                 self.assertFalse(at.exception, msg=f"AppTest raised exception: {at.exception}")
                 self.assertTrue(any("Liquidity Scalping" in m.value for m in at.markdown))
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_15m_interval_aliases_and_short_history_overlays(self):
+        self.assertEqual(resolve_angel_interval("15m"), "FIFTEEN_MINUTE")
+        self.assertEqual(resolve_angel_interval("15min"), "FIFTEEN_MINUTE")
+        self.assertEqual(resolve_angel_interval("FIFTEEN_MINUTE"), "FIFTEEN_MINUTE")
+
+        # Short 15m dataset (10 candles) should not crash or silently skip structure/swings
+        short_bars = _bullish_trend_bars(10)
+        df_short_15m = _build_ohlc(short_bars, freq="15min")
+        s15_short = analyze_timeframe_structure(df_short_15m)
+        self.assertGreaterEqual(len(s15_short["swing_highs"]), 1)
+        self.assertGreaterEqual(len(s15_short["swing_lows"]), 1)
+        self.assertGreater(s15_short["atr"], 0.0)
+
+        # Full 15m SMC setup (even if 5m batch data is missing/empty) must plot POI, Sweep, and levels
+        df_15m = _build_ohlc(_bullish_smc_setup_bars(with_sweep=True), freq="15min")
+        res = analyze_liquidity_scalping(
+            df_chart_raw=df_15m,
+            df_5m_raw=pd.DataFrame(),
+            df_15m_raw=df_15m,
+            timeframe="FIFTEEN_MINUTE",
+        )
+        self.assertTrue(res["mtf"]["aligned"])
+        self.assertEqual(res["mtf"]["timeframe"], "15m")
+        self.assertEqual(res["status"], "SIGNAL_BUY")
+        self.assertGreaterEqual(len(res["poi_zones"]), 1)
+        self.assertIsNotNone(res["sweep"])
+        self.assertIsNotNone(res["setup"])
+
+        spec, _ = build_candlestick_echarts(df_15m, "15m SMC Chart", smc_analysis=res)
+        self.assertIsNotNone(spec)
+        candle_series = spec["series"][0]
+        self.assertGreaterEqual(len(candle_series["markArea"]["data"]), 1)
+        mark_line_names = {m["name"] for m in candle_series["markLine"]["data"]}
+        self.assertIn("Sweep SL", mark_line_names)
+        self.assertTrue({"EQH", "BSL"} & mark_line_names)
+        self.assertTrue({"EQL", "SSL"} & mark_line_names)
+
+    def test_app_chart_tab_renders_15m_smc_panel(self):
+        from streamlit.testing.v1 import AppTest
+
+        df_5m = _build_ohlc(_bullish_trend_bars(30), freq="5min")
+        df_15m = _build_ohlc(_bullish_smc_setup_bars(with_sweep=True), freq="15min")
+        idx_d = pd.date_range("2026-01-01", periods=220, freq="B")
+        df_daily = pd.DataFrame(
+            {"Open": 100.0, "High": 105.0, "Low": 95.0, "Close": 102.0, "Volume": 100000.0},
+            index=idx_d,
+        )
+
+        def fake_batch(tickers, period, interval, to_ist=True):
+            if interval == "5m":
+                return {t: df_5m.copy() for t in tickers}
+            if interval == "15m":
+                return {t: df_15m.copy() for t in tickers}
+            return {t: df_daily.copy() for t in tickers}
+
+        orig_cwd = os.getcwd()
+        os.chdir(PROJECT_DIR)
+        try:
+            with (
+                patch("angel_client.get_angel_connection_info", return_value={"configured": False, "package_installed": True, "ready": False, "connected": False, "last_error": ""}),
+                patch("data_fetcher.fetch_batch_ohlcv", side_effect=fake_batch),
+                patch("data_fetcher.fetch_live_chart_ohlcv", return_value=(df_15m.copy(), "Yahoo Finance")),
+                patch("data_fetcher.get_cached_angel_quotes", return_value={}),
+                patch("data_fetcher.get_cached_angel_pcr", return_value={}),
+                patch("data_fetcher.get_cached_news_pool", return_value=[]),
+            ):
+                at = AppTest.from_file(str(PROJECT_DIR / "app.py"), default_timeout=20)
+                at.session_state["main_tabs"] = "📈 चार्ट व Backtest"
+                at.session_state["chart_tf"] = "15m"
+                at.run()
+                self.assertFalse(at.exception, msg=f"AppTest raised exception: {at.exception}")
+                self.assertTrue(any("Liquidity Scalping" in m.value for m in at.markdown))
+                self.assertTrue(any("15m" in c.value for c in at.markdown))
         finally:
             os.chdir(orig_cwd)
 

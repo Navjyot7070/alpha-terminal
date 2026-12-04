@@ -35,10 +35,23 @@ INDEX_TOKENS: dict[str, dict[str, str]] = {
 
 ANGEL_INTERVAL_MAP = {
     "1m": "ONE_MINUTE",
+    "1min": "ONE_MINUTE",
+    "one_minute": "ONE_MINUTE",
     "5m": "FIVE_MINUTE",
+    "5min": "FIVE_MINUTE",
+    "five_minute": "FIVE_MINUTE",
     "15m": "FIFTEEN_MINUTE",
+    "15min": "FIFTEEN_MINUTE",
+    "fifteen_minute": "FIFTEEN_MINUTE",
     "1d": "ONE_DAY",
+    "one_day": "ONE_DAY",
 }
+
+
+def resolve_angel_interval(interval: str) -> str | None:
+    """Resolve UI/pandas/Angel interval aliases (e.g. '15m', '15min', 'FIFTEEN_MINUTE') to SmartAPI key."""
+    key = str(interval or "").strip().lower()
+    return ANGEL_INTERVAL_MAP.get(key)
 
 _SESSION_LOCK = threading.Lock()
 _SESSION_STATE: dict = {
@@ -331,7 +344,7 @@ def fetch_angel_candles(
     to_ist: bool = True,
 ) -> pd.DataFrame:
     """Fetch OHLCV historical/intraday candles from Angel One SmartAPI with auto-retry on expired token."""
-    angel_iv = ANGEL_INTERVAL_MAP.get(interval)
+    angel_iv = resolve_angel_interval(interval)
     if not angel_iv:
         return pd.DataFrame()
 
