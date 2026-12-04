@@ -24,7 +24,16 @@ from data_fetcher import (
     get_cached_angel_quotes,
     get_cached_news_pool,
 )
-from liquidity_scalping import analyze_liquidity_scalping
+from hud_theme import (
+    inject_jarvis_hud_css,
+    render_jarvis_scanner_header,
+    render_live_chart_hud_strip,
+)
+from liquidity_scalping import (
+    analyze_liquidity_scalping,
+    format_smc_telegram_message,
+    summarize_live_chart_levels,
+)
 from news_engine import get_market_news_teji_mandi, match_stock_news_fast
 from paper_trades import (
     add_paper_trade,
@@ -56,6 +65,7 @@ st.set_page_config(
     page_icon=":material/bolt:",
     layout="wide",
 )
+inject_jarvis_hud_css()
 
 
 def _signal_color(sig: str) -> str:
@@ -124,19 +134,11 @@ with st.sidebar:
             st.cache_data.clear()
             st.rerun()
 
-h1, h2 = st.columns([3, 1], vertical_alignment="center")
-with h1:
-    st.title("⚡ Alpha Terminal Pro V5")
-    st.caption("सोप्या भाषेत — Nifty, शेअर्स, चार्ट, Backtest, Paper Trade, सोन्याचा दर, VIX आणि बातम्या")
-with h2:
-    with st.container(border=True):
-        st.badge(
-            "LIVE MARKET" if session_status["is_live_market"] else "MARKET CLOSED",
-            icon=":material/sensors:" if session_status["is_live_market"] else ":material/pause_circle:",
-            color="green" if session_status["is_live_market"] else "orange",
-        )
-        st.caption(f"{now_ist.strftime('%d-%m-%Y %H:%M:%S IST')}")
-        st.caption(session_status["label"])
+render_jarvis_scanner_header(
+    is_live=session_status["is_live_market"],
+    time_str=now_ist.strftime("%d-%m-%Y %H:%M:%S IST"),
+    session_label=session_status["label"],
+)
 
 run_every = 60 if refresh_choice == "60s" else (120 if refresh_choice == "120s" else None)
 
@@ -554,7 +556,9 @@ def render_terminal_workspace() -> None:
             st.caption("माऊस व्हीलने Zoom करा, ड्रॅग करून Scroll करा किंवा तळाचा स्लायडर वापरा.")
 
             instrument_options = ["NIFTY 50", "BANK NIFTY"] + idf["name"].tolist()
-            c_sel1, c_sel2, c_sel3, c_sel4, c_sel5 = st.columns([2, 1, 1.2, 0.8, 1], vertical_alignment="bottom")
+            c_sel1, c_sel2, c_sel3, c_sel4, c_sel5, c_sel6 = st.columns(
+                [1.8, 0.9, 1.1, 0.75, 0.85, 0.85], vertical_alignment="bottom"
+            )
             with c_sel1:
                 chosen_name = st.selectbox("चार्ट व Backtest साठी निवडा", instrument_options, key="chart_pick")
             with c_sel2:
@@ -570,6 +574,8 @@ def render_terminal_workspace() -> None:
                 show_pins = st.toggle("Pattern पिन", value=True, key="chart_pins")
             with c_sel5:
                 show_smc = st.toggle("Liquidity SMC", value=True, key="chart_smc")
+            with c_sel6:
+                mobile_chart = st.toggle("Mobile चार्ट", value=False, key="chart_mobile")
 
             if chosen_name == "NIFTY 50":
                 chosen_ticker = "^NSEI"
@@ -613,10 +619,15 @@ def render_terminal_workspace() -> None:
                         timeframe=tf,
                     )
 
+                chart_title = (
+                    f"{chosen_name} ({tf})"
+                    if mobile_chart
+                    else f"{chosen_name} ({tf}) [{data_src}] — EMA9 | EMA20 | VWAP"
+                    + (" | SMC" if show_smc else "")
+                )
                 spec, live_ohlc = build_candlestick_echarts(
                     df_live,
-                    title=f"{chosen_name} ({tf}) [{data_src}] — EMA9 | EMA20 | VWAP"
-                    + (" | SMC POI & Sweep" if show_smc else ""),
+                    title=chart_title,
                     entry=sf(chosen_info.get("entry")),
                     sl=sf(chosen_info.get("sl")),
                     t1=sf(chosen_info.get("t1")),
@@ -625,15 +636,31 @@ def render_terminal_workspace() -> None:
                     pdl=sf(chosen_info.get("pdl")),
                     show_pattern_pins=show_pins,
                     smc_analysis=smc_analysis,
+                    compact_mobile=mobile_chart,
                 )
 
                 if spec is not None and live_ohlc:
-                    st.badge(
-                        f"स्रोत: {data_src}",
-                        icon=":material/bolt:" if "Angel" in data_src else ":material/cloud:",
-                        color="green" if "Angel" in data_src else "blue",
-                    )
                     pfx = "" if chosen_ticker.startswith("^") else "₹"
+                    hud_levels = summarize_live_chart_levels(
+                        smc_analysis=smc_analysis,
+                        ltp=live_ohlc["close"],
+                        prefix=pfx,
+                    )
+                    render_live_chart_hud_strip(
+                        hud_levels=hud_levels,
+                        instrument_name=chosen_name,
+                        tf=tf,
+                        ltp_str=f"{pfx}{live_ohlc['close']:,.2f}",
+                        data_src=data_src,
+                    )
+
+                    st.echarts_chart(
+                        spec,
+                        height=390 if mobile_chart else 560,
+                        key=f"echarts_{chosen_ticker}_{tf}_{'m' if mobile_chart else 'd'}",
+                        alt=f"{chosen_name} {tf} interactive candlestick chart with zoom, scroll, EMA9, EMA20, VWAP, patterns and volume",
+                    )
+
                     m1, m2, m3, m4 = st.columns(4)
                     m1.metric(
                         "चालू भाव (LTP)",
@@ -667,16 +694,53 @@ def render_terminal_workspace() -> None:
                         height="stretch",
                     )
 
-                    st.echarts_chart(
-                        spec,
-                        height=580,
-                        key=f"echarts_{chosen_ticker}_{tf}",
-                        alt=f"{chosen_name} {tf} interactive candlestick chart with zoom, scroll, EMA9, EMA20, VWAP, patterns and volume",
-                    )
-
                     if smc_analysis:
                         with st.container(border=True):
-                            st.markdown("#### 🎯 Liquidity Scalping Strategy (5-Step Live Chart Analysis)")
+                            tg_ready = all(load_telegram_credentials().values())
+                            tg_msg = format_smc_telegram_message(
+                                instrument_name=chosen_name,
+                                timeframe=tf,
+                                ltp=live_ohlc["close"],
+                                hud_levels=hud_levels,
+                                prefix=pfx,
+                            )
+                            smc_hdr1, smc_hdr2, smc_hdr3 = st.columns([2.2, 1.1, 1.1], vertical_alignment="center")
+                            smc_hdr1.markdown("#### 🎯 Liquidity Scalping Strategy (5-Step Live Chart Analysis)")
+                            auto_tg = smc_hdr2.toggle(
+                                "Auto Telegram (CALL/PUT)",
+                                value=True,
+                                key="smc_auto_tg",
+                                disabled=not tg_ready,
+                            )
+                            if smc_hdr3.button(
+                                "Telegram वर पाठवा",
+                                icon=":material/send:",
+                                width="stretch",
+                                key="smc_send_tg_btn",
+                                disabled=not tg_ready,
+                            ):
+                                ok_smc_tg = send_telegram_alert(tg_msg)
+                                st.toast(
+                                    "मराठी SMC अलर्ट Telegram वर पाठवला!" if ok_smc_tg else "Telegram अलर्ट पाठवता आला नाही.",
+                                    icon=":material/send:",
+                                )
+
+                            if tg_ready and auto_tg and hud_levels["action_label"] in {"BUY CALL", "BUY PUT"}:
+                                sent_keys = st.session_state.setdefault("sent_smc_tg_keys", set())
+                                confirm_ts = str(((smc_analysis.get("sweep") or {}).get("confirm_time")) or "")
+                                sig_key = f"{chosen_ticker}|{tf}|{hud_levels['action_label']}|{hud_levels['buy_text']}|{confirm_ts}"
+                                if sig_key not in sent_keys:
+                                    if send_telegram_alert(tg_msg):
+                                        sent_keys.add(sig_key)
+                                        st.toast(
+                                            f"📩 {chosen_name}: {hud_levels['action_label']} @ {hud_levels['buy_text']} Telegram वर पाठवला!",
+                                            icon=":material/send:",
+                                        )
+                            elif not tg_ready:
+                                st.caption(
+                                    "📩 थेट मराठी Telegram अलर्टसाठी `.streamlit/secrets.toml` किंवा `angelone.env` मध्ये `TELEGRAM_BOT_TOKEN` व `TELEGRAM_CHAT_ID` ठेवा."
+                                )
+
                             mtf = smc_analysis["mtf"]
                             s_col1, s_col2, s_col3 = st.columns(3)
                             with s_col1:

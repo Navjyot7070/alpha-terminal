@@ -1026,3 +1026,209 @@ def analyze_liquidity_scalping(
         "active_bos": active_bos,
         "steps": steps,
     }
+
+
+def _pick_nearest_above_below(
+    levels: list[float],
+    ref_price: float,
+) -> tuple[float | None, float | None]:
+    """Return nearest level strictly above and strictly below ref_price (with latest fallback)."""
+    above = sorted(v for v in levels if v > ref_price)
+    below = sorted((v for v in levels if v < ref_price), reverse=True)
+    return (above[0] if above else None), (below[0] if below else None)
+
+
+def summarize_live_chart_levels(
+    smc_analysis: dict | None,
+    ltp: float,
+    prefix: str = "",
+) -> dict:
+    """
+    Build a compact, purely live-chart analytical summary for the top chart HUD strip:
+    1) Liquidity (EQH/EQL/Sweep/BSL/SSL),
+    2) Active POI Level (OB + FVG),
+    3) Action (BUY CALL / BUY PUT / WAIT) & potential Buy trigger level,
+    4) Exit / Target level (next liquidity/swing or 1:2 RR) + compact SL reference.
+    Zero hardcoded levels and zero paper-trade/order side effects.
+    """
+    if not smc_analysis:
+        return {
+            "liquidity_text": "—",
+            "liquidity_sub": "Liquidity SMC बंद आहे",
+            "poi_text": "—",
+            "poi_sub": "POI विश्लेषण प्रलंबित",
+            "action_label": "WAIT",
+            "action_tone": "wait",
+            "buy_text": "—",
+            "buy_sub": "SMC टॉगल चालू करा",
+            "exit_text": "—",
+            "exit_sub": "Target / SL उपलब्ध नाही",
+        }
+
+    struct = smc_analysis.get("structure") or {}
+    poi_zones = smc_analysis.get("poi_zones") or []
+    sweep = smc_analysis.get("sweep")
+    setup = smc_analysis.get("setup")
+    mtf = smc_analysis.get("mtf") or {}
+    atr = float(struct.get("atr") or max(ltp * 0.002, 1.0))
+
+    eqh_prices = [float(x["price"]) for x in (struct.get("eqh") or [])]
+    eql_prices = [float(x["price"]) for x in (struct.get("eql") or [])]
+    sh_prices = [float(x["price"]) for x in (struct.get("swing_highs") or [])]
+    sl_prices = [float(x["price"]) for x in (struct.get("swing_lows") or [])]
+
+    bsl_pool, _ = _pick_nearest_above_below(eqh_prices, ltp)
+    _, ssl_pool = _pick_nearest_above_below(eql_prices, ltp)
+    bsl_swing, _ = _pick_nearest_above_below(sh_prices, ltp)
+    _, ssl_swing = _pick_nearest_above_below(sl_prices, ltp)
+
+    bsl_val = bsl_pool if bsl_pool is not None else (bsl_swing if bsl_swing is not None else (sh_prices[-1] if sh_prices else None))
+    ssl_val = ssl_pool if ssl_pool is not None else (ssl_swing if ssl_swing is not None else (sl_prices[-1] if sl_prices else None))
+    bsl_tag = "EQH" if bsl_pool is not None else "BSL"
+    ssl_tag = "EQL" if ssl_pool is not None else "SSL"
+
+    # 1. Liquidity Summary
+    if sweep:
+        liquidity_text = f"Sweep {prefix}{sweep['sweep_level']:,.2f}"
+        extra = f"{bsl_tag} {prefix}{bsl_val:,.2f}" if (bsl_val and sweep["sweep_level"] != bsl_val) else (
+            f"{ssl_tag} {prefix}{ssl_val:,.2f}" if ssl_val else "Liquidity Grabbed"
+        )
+        liquidity_sub = f"Wick {prefix}{sweep['sweep_price']:,.2f} | {extra}"
+    elif bsl_val is not None and ssl_val is not None:
+        liquidity_text = f"{bsl_tag} {prefix}{bsl_val:,.2f}"
+        liquidity_sub = f"{ssl_tag} {prefix}{ssl_val:,.2f}"
+    elif bsl_val is not None:
+        liquidity_text = f"{bsl_tag} {prefix}{bsl_val:,.2f}"
+        liquidity_sub = "वरची Liquidity पातळी"
+    elif ssl_val is not None:
+        liquidity_text = f"{ssl_tag} {prefix}{ssl_val:,.2f}"
+        liquidity_sub = "खालची Liquidity पातळी"
+    else:
+        liquidity_text = "स्कॅन चालू..."
+        liquidity_sub = "स्पष्ट EQH/EQL तयार होत आहे"
+
+    # 2. Active POI Level
+    active_poi = (sweep or {}).get("poi")
+    if active_poi is None and poi_zones:
+        active_poi = min(
+            poi_zones,
+            key=lambda z: (
+                0.0 if z["low"] <= ltp <= z["high"] else min(abs(ltp - z["low"]), abs(ltp - z["high"])),
+                not z.get("is_high_prob", False),
+            ),
+        )
+
+    if active_poi is not None:
+        poi_text = f"{prefix}{active_poi['low']:,.2f} – {prefix}{active_poi['high']:,.2f}"
+        poi_sub = str(active_poi.get("label") or active_poi.get("zone_type") or "POI Zone")
+    else:
+        poi_text = "स्पष्ट झोन नाही"
+        poi_sub = (
+            "15m/5m Conflict — प्रतीक्षा करा"
+            if smc_analysis.get("status") == "NO_TRADE_CONFLICT"
+            else "नवीन OB + FVG तयार होत आहे"
+        )
+
+    # 3 & 4. Action & Buy + Exit / Target (with small SL ref)
+    if setup:
+        is_buy = setup["side"] == "BUY"
+        action_label = "BUY CALL" if is_buy else "BUY PUT"
+        action_tone = "bull" if is_buy else "bear"
+        buy_text = f"{prefix}{setup['entry']:,.2f}"
+        buy_sub = "Sweep + Confirm पूर्ण (Live)"
+        exit_text = f"{prefix}{setup['target']:,.2f}"
+        exit_sub = f"1:2: {prefix}{setup['rr_1_2']:,.2f} | SL: {prefix}{setup['sl']:,.2f}"
+    elif active_poi is not None and mtf.get("bias") in {"BULLISH", "BEARISH"}:
+        bias = mtf["bias"]
+        action_label = "WAIT"
+        action_tone = "wait"
+        if bias == "BULLISH":
+            proj_buy = float(active_poi["high"])
+            proj_sl = round(float(active_poi["low"]) - max(atr * 0.25, proj_buy * 0.0005), 2)
+            proj_risk = max(proj_buy - proj_sl, proj_buy * 0.001)
+            proj_1_2 = round(proj_buy + 2.0 * proj_risk, 2)
+            cand_targets = sorted(v for v in (eqh_prices + sh_prices) if v >= proj_buy + 1.5 * proj_risk)
+            proj_target = round(cand_targets[0], 2) if cand_targets else proj_1_2
+            buy_text = "कन्फर्मेशन प्रलंबित"
+            buy_sub = f"संभाव्य CALL ~{prefix}{proj_buy:,.2f} (Sweep+Confirm नंतर)"
+        else:
+            proj_buy = float(active_poi["low"])
+            proj_sl = round(float(active_poi["high"]) + max(atr * 0.25, proj_buy * 0.0005), 2)
+            proj_risk = max(proj_sl - proj_buy, proj_buy * 0.001)
+            proj_1_2 = round(proj_buy - 2.0 * proj_risk, 2)
+            cand_targets = sorted((v for v in (eql_prices + sl_prices) if v <= proj_buy - 1.5 * proj_risk), reverse=True)
+            proj_target = round(cand_targets[0], 2) if cand_targets else proj_1_2
+            buy_text = "कन्फर्मेशन प्रलंबित"
+            buy_sub = f"संभाव्य PUT ~{prefix}{proj_buy:,.2f} (Sweep+Confirm नंतर)"
+
+        exit_text = f"{prefix}{proj_target:,.2f}"
+        exit_sub = f"1:2: {prefix}{proj_1_2:,.2f} | SL: {prefix}{proj_sl:,.2f}"
+    else:
+        action_label = "WAIT"
+        action_tone = "wait"
+        buy_text = "सेटअप प्रतिक्षेत"
+        buy_sub = str(mtf.get("reason") or "15m + 5m Align ची वाट पहा")[:54]
+        if bsl_val is not None and ssl_val is not None:
+            exit_text = f"{prefix}{bsl_val:,.2f} / {prefix}{ssl_val:,.2f}"
+            exit_sub = "वरील BSL / खालील SSL स्तर"
+        else:
+            exit_text = "—"
+            exit_sub = "नवीन स्विंग पातळी प्रलंबित"
+
+    return {
+        "liquidity_text": liquidity_text,
+        "liquidity_sub": liquidity_sub,
+        "poi_text": poi_text,
+        "poi_sub": poi_sub,
+        "action_label": action_label,
+        "action_tone": action_tone,
+        "buy_text": buy_text,
+        "buy_sub": buy_sub,
+        "exit_text": exit_text,
+        "exit_sub": exit_sub,
+    }
+
+
+def format_smc_telegram_message(
+    instrument_name: str,
+    timeframe: str,
+    ltp: float,
+    hud_levels: dict,
+    prefix: str = "",
+) -> str:
+    """
+    Format the live SMC chart analysis (Liquidity, POI, BUY CALL/PUT @ live level, Exit & SL)
+    in crisp Marathi for direct Telegram alerts.
+    """
+    act = str(hud_levels.get("action_label") or "WAIT")
+    liq_t = str(hud_levels.get("liquidity_text") or "—")
+    liq_s = str(hud_levels.get("liquidity_sub") or "")
+    poi_t = str(hud_levels.get("poi_text") or "—")
+    buy_t = str(hud_levels.get("buy_text") or "—")
+    buy_s = str(hud_levels.get("buy_sub") or "")
+    exit_t = str(hud_levels.get("exit_text") or "—")
+    exit_s = str(hud_levels.get("exit_sub") or "")
+
+    header = (
+        f"🎯 Alpha Terminal — Liquidity SMC ({timeframe})\n"
+        f"📌 {instrument_name} | चालू भाव (LTP): {prefix}{ltp:,.2f}\n"
+        f"💧 Liquidity: {liq_t}" + (f" ({liq_s})" if liq_s else "") + "\n"
+        f"📦 POI झोन: {poi_t}"
+    )
+
+    if act in {"BUY CALL", "BUY PUT"}:
+        icon = "🟢" if act == "BUY CALL" else "🔴"
+        return (
+            f"{header}\n\n"
+            f"{icon} {act} @ {buy_t}\n"
+            f"🏁 Exit (Target): {exit_t}\n"
+            f"🛑 {exit_s}\n"
+            f"ℹ️ नियम: 1:2 वर 50% नफा बुक करून SL Break-Even वर आणा."
+        )
+
+    return (
+        f"{header}\n\n"
+        f"⏳ स्थिती: प्रतीक्षा करा (WAIT — कन्फर्मेशन प्रलंबित)\n"
+        f"🔎 संभाव्य पातळी: {buy_s}\n"
+        f"🏁 संभाव्य Exit: {exit_t} ({exit_s})"
+    )

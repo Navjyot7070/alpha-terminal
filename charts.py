@@ -28,6 +28,7 @@ def build_candlestick_echarts(
     max_bars: int = 240,
     show_pattern_pins: bool = True,
     smc_analysis: dict | None = None,
+    compact_mobile: bool = False,
 ) -> tuple[dict | None, dict]:
     """
     Build a TradingView-style Apache ECharts option dict with:
@@ -93,16 +94,17 @@ def build_candlestick_echarts(
     ema20 = [round(sf(v), 2) for v in plot_df["EMA20"]]
     vwap = [round(sf(v), 2) for v in plot_df["VWAP"]]
 
-    # Default visible window: last ~75 candles so candles are thick & clear, while user can scroll/zoom back
+    # Default visible window: last ~40 candles on mobile or ~75 candles on PC so candles stay crisp
     total_bars = len(times)
-    start_pct = max(0, round((1.0 - min(75, total_bars) / max(1, total_bars)) * 100))
+    vis_bars = 40 if compact_mobile else 75
+    start_pct = max(0, round((1.0 - min(vis_bars, total_bars) / max(1, total_bars)) * 100))
 
     mark_lines = [
         {
             "yAxis": round(ltp, 2),
             "name": "LTP",
             "lineStyle": {"color": "#E2E8F0", "type": "dashed", "width": 1.2},
-            "label": {"formatter": f"LTP {ltp:,.2f}", "position": "insideEndTop", "color": "#F8FAFC"},
+            "label": {"formatter": f"LTP {ltp:,.1f}", "position": "insideEndTop", "color": "#F8FAFC", "fontSize": 10},
         }
     ]
     smc_setup = (smc_analysis or {}).get("setup")
@@ -119,16 +121,17 @@ def build_candlestick_echarts(
                     "yAxis": round(float(val), 2),
                     "name": lbl,
                     "lineStyle": {"color": clr, "type": "dotted", "width": 1.3},
-                    "label": {"formatter": f"{lbl} {val:,.2f}", "position": "insideEndTop", "color": clr},
+                    "label": {"formatter": f"{lbl} {val:,.1f}", "position": "insideEndTop", "color": clr, "fontSize": 10},
                 })
-    for lbl, val, clr in [("PDH", pdh, "#94A3B8"), ("PDL", pdl, "#64748B")]:
-        if val > 0:
-            mark_lines.append({
-                "yAxis": round(float(val), 2),
-                "name": lbl,
-                "lineStyle": {"color": clr, "type": "dotted", "width": 1.2},
-                "label": {"formatter": f"{lbl} {val:,.2f}", "position": "insideStartTop", "color": clr},
-            })
+    if not compact_mobile:
+        for lbl, val, clr in [("PDH", pdh, "#94A3B8"), ("PDL", pdl, "#64748B")]:
+            if val > 0:
+                mark_lines.append({
+                    "yAxis": round(float(val), 2),
+                    "name": lbl,
+                    "lineStyle": {"color": clr, "type": "dotted", "width": 1.1},
+                    "label": {"formatter": f"{lbl} {val:,.1f}", "position": "insideStartTop", "color": clr, "fontSize": 10},
+                })
 
     # SMC Liquidity Scalping overlays: POI zones (markArea), Liquidity Pools, BOS, Sweep & Management lines
     mark_areas = []
@@ -175,14 +178,14 @@ def build_candlestick_echarts(
             ])
 
         struct = smc_analysis.get("structure") or {}
-        eqh_list = (struct.get("eqh") or [])[-2:]
-        eql_list = (struct.get("eql") or [])[-2:]
+        eqh_list = (struct.get("eqh") or [])[-1 if compact_mobile else -2 :]
+        eql_list = (struct.get("eql") or [])[-1 if compact_mobile else -2 :]
         for eq in eqh_list:
             mark_lines.append({
                 "yAxis": round(float(eq["price"]), 2),
                 "name": "EQH",
                 "lineStyle": {"color": "#F59E0B", "type": "dashed", "width": 1.1},
-                "label": {"formatter": f"EQH Liq {eq['price']:,.2f}", "position": "insideStartTop", "color": "#FCD34D"},
+                "label": {"formatter": f"EQH {eq['price']:,.1f}", "position": "insideStartTop", "color": "#FCD34D", "fontSize": 10},
             })
         if not eqh_list and (struct.get("swing_highs") or []):
             bsl = struct["swing_highs"][-1]
@@ -190,7 +193,7 @@ def build_candlestick_echarts(
                 "yAxis": round(float(bsl["price"]), 2),
                 "name": "BSL",
                 "lineStyle": {"color": "#F59E0B", "type": "dotted", "width": 1.1},
-                "label": {"formatter": f"BSL Liq {bsl['price']:,.2f}", "position": "insideStartTop", "color": "#FCD34D"},
+                "label": {"formatter": f"BSL {bsl['price']:,.1f}", "position": "insideStartTop", "color": "#FCD34D", "fontSize": 10},
             })
 
         for eq in eql_list:
@@ -198,7 +201,7 @@ def build_candlestick_echarts(
                 "yAxis": round(float(eq["price"]), 2),
                 "name": "EQL",
                 "lineStyle": {"color": "#38BDF8", "type": "dashed", "width": 1.1},
-                "label": {"formatter": f"EQL Liq {eq['price']:,.2f}", "position": "insideStartBottom", "color": "#7DD3FC"},
+                "label": {"formatter": f"EQL {eq['price']:,.1f}", "position": "insideStartBottom", "color": "#7DD3FC", "fontSize": 10},
             })
         if not eql_list and (struct.get("swing_lows") or []):
             ssl = struct["swing_lows"][-1]
@@ -206,29 +209,38 @@ def build_candlestick_echarts(
                 "yAxis": round(float(ssl["price"]), 2),
                 "name": "SSL",
                 "lineStyle": {"color": "#38BDF8", "type": "dotted", "width": 1.1},
-                "label": {"formatter": f"SSL Liq {ssl['price']:,.2f}", "position": "insideStartBottom", "color": "#7DD3FC"},
+                "label": {"formatter": f"SSL {ssl['price']:,.1f}", "position": "insideStartBottom", "color": "#7DD3FC", "fontSize": 10},
             })
 
         if smc_setup:
-            for lbl, val, clr, ltype in [
-                (f"SMC {smc_setup['side']}", smc_setup["entry"], "#38BDF8", "solid"),
-                ("Sweep SL", smc_setup["sl"], "#EF4444", "dashed"),
-                ("1:2 (50% + BE)", smc_setup["rr_1_2"], "#FACC15", "dotted"),
-                ("1:3 (50% + BE)", smc_setup["rr_1_3"], "#A3E635", "dotted"),
-                (f"Target ({smc_setup['target_label']})", smc_setup["target"], "#22C55E", "dashed"),
-            ]:
+            setup_lines = [
+                (f"SMC {smc_setup['side']}", f"{smc_setup['side']} {smc_setup['entry']:,.1f}", smc_setup["entry"], "#38BDF8", "solid"),
+                ("Sweep SL", f"SL {smc_setup['sl']:,.1f}", smc_setup["sl"], "#EF4444", "dashed"),
+                ("Target", f"Target {smc_setup['target']:,.1f}", smc_setup["target"], "#22C55E", "dashed"),
+            ]
+            if not compact_mobile:
+                setup_lines.extend([
+                    ("1:2 (50% + BE)", f"1:2 BE {smc_setup['rr_1_2']:,.1f}", smc_setup["rr_1_2"], "#FACC15", "dotted"),
+                    ("1:3 (50% + BE)", f"1:3 BE {smc_setup['rr_1_3']:,.1f}", smc_setup["rr_1_3"], "#A3E635", "dotted"),
+                ])
+            for nm, disp, val, clr, ltype in setup_lines:
                 if val > 0:
                     mark_lines.append({
                         "yAxis": round(float(val), 2),
-                        "name": lbl,
-                        "lineStyle": {"color": clr, "type": ltype, "width": 1.5},
-                        "label": {"formatter": f"{lbl}: {val:,.2f}", "position": "insideEndTop", "color": clr},
+                        "name": nm,
+                        "lineStyle": {"color": clr, "type": ltype, "width": 1.4},
+                        "label": {"formatter": disp, "position": "insideEndTop", "color": clr, "fontSize": 10},
                     })
 
-    # Pattern markPoints directly on candles (clear full names with pill background)
+    # Pattern markPoints directly on candles (capped to latest 6 non-overlapping patterns, hidden in mobile mode)
     mark_points = []
-    if show_pattern_pins:
-        for i_bar, (_, r) in enumerate(plot_df.iterrows()):
+    if show_pattern_pins and not compact_mobile:
+        pat_candidates = [
+            (i_bar, r)
+            for i_bar, (_, r) in enumerate(plot_df.iterrows())
+            if str(r.get("Pattern", "") or "") not in ("", "Doji")
+        ][-6:]
+        for i_bar, r in pat_candidates:
             pat = str(r.get("Pattern", "") or "")
             bias = str(r.get("Pattern_Bias", "") or "")
             if not pat or pat == "Doji":
@@ -378,26 +390,30 @@ def build_candlestick_echarts(
         "backgroundColor": "transparent",
         "title": {
             "text": title,
-            "left": 8,
+            "left": 6,
             "top": 2,
-            "textStyle": {"color": "#F8FAFC", "fontSize": 14, "fontWeight": 600},
+            "textStyle": {"color": "#F8FAFC", "fontSize": 12 if compact_mobile else 14, "fontWeight": 600},
         },
         "legend": {
             "data": ["Candles", "EMA9", "EMA20", "VWAP"],
-            "top": 28,
-            "left": 8,
-            "textStyle": {"color": "#CBD5E1"},
+            "top": 25,
+            "left": 6,
+            "itemWidth": 12,
+            "itemGap": 8,
+            "textStyle": {"color": "#CBD5E1", "fontSize": 10 if compact_mobile else 11},
         },
         "tooltip": {
             "trigger": "axis",
             "axisPointer": {"type": "cross"},
+            "confine": True,
             "backgroundColor": "rgba(15, 23, 42, 0.94)",
             "borderColor": "#334155",
-            "textStyle": {"color": "#F8FAFC", "fontSize": 12},
+            "textStyle": {"color": "#F8FAFC", "fontSize": 11},
         },
         "axisPointer": {"link": [{"xAxisIndex": "all"}]},
         "toolbox": {
-            "right": 14,
+            "show": not compact_mobile,
+            "right": 12,
             "top": 2,
             "feature": {
                 "dataZoom": {"yAxisIndex": "none"},
@@ -406,8 +422,8 @@ def build_candlestick_echarts(
             "iconStyle": {"borderColor": "#94A3B8"},
         },
         "grid": [
-            {"left": "5%", "right": "4%", "top": 66, "height": "57%"},
-            {"left": "5%", "right": "4%", "top": "74%", "height": "14%"},
+            {"left": 8, "right": 58, "top": 54, "height": "60%"},
+            {"left": 8, "right": 58, "top": "74%", "height": "14%"},
         ],
         "xAxis": [
             {
@@ -424,7 +440,7 @@ def build_candlestick_echarts(
                 "data": times,
                 "boundaryGap": True,
                 "axisLine": {"lineStyle": {"color": "#334155"}},
-                "axisLabel": {"color": "#94A3B8", "fontSize": 11},
+                "axisLabel": {"color": "#94A3B8", "fontSize": 10, "hideOverlap": True},
                 "splitLine": {"show": False},
             },
         ],
@@ -434,7 +450,7 @@ def build_candlestick_echarts(
                 "position": "right",
                 "splitArea": {"show": False},
                 "splitLine": {"lineStyle": {"color": "rgba(51, 65, 85, 0.45)"}},
-                "axisLabel": {"color": "#CBD5E1", "fontSize": 11},
+                "axisLabel": {"color": "#CBD5E1", "fontSize": 10},
             },
             {
                 "scale": True,

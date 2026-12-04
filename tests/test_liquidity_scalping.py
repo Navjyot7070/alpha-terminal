@@ -17,7 +17,12 @@ if str(PROJECT_DIR) not in sys.path:
 
 from angel_client import resolve_angel_interval  # noqa: E402
 from charts import build_candlestick_echarts  # noqa: E402
-from liquidity_scalping import analyze_liquidity_scalping, analyze_timeframe_structure  # noqa: E402
+from liquidity_scalping import (  # noqa: E402
+    analyze_liquidity_scalping,
+    analyze_timeframe_structure,
+    format_smc_telegram_message,
+    summarize_live_chart_levels,
+)
 from trading_engine import IST  # noqa: E402
 
 
@@ -234,6 +239,7 @@ class TestLiquidityScalping(unittest.TestCase):
         try:
             with (
                 patch("angel_client.get_angel_connection_info", return_value={"configured": False, "package_installed": True, "ready": False, "connected": False, "last_error": ""}),
+                patch("angel_client.load_telegram_credentials", return_value={"bot_token": "", "chat_id": ""}),
                 patch("data_fetcher.fetch_batch_ohlcv", side_effect=fake_batch),
                 patch("data_fetcher.fetch_live_chart_ohlcv", return_value=(df_5m.copy(), "Yahoo Finance")),
                 patch("data_fetcher.get_cached_angel_quotes", return_value={}),
@@ -308,6 +314,7 @@ class TestLiquidityScalping(unittest.TestCase):
         try:
             with (
                 patch("angel_client.get_angel_connection_info", return_value={"configured": False, "package_installed": True, "ready": False, "connected": False, "last_error": ""}),
+                patch("angel_client.load_telegram_credentials", return_value={"bot_token": "", "chat_id": ""}),
                 patch("data_fetcher.fetch_batch_ohlcv", side_effect=fake_batch),
                 patch("data_fetcher.fetch_live_chart_ohlcv", return_value=(df_15m.copy(), "Yahoo Finance")),
                 patch("data_fetcher.get_cached_angel_quotes", return_value={}),
@@ -323,6 +330,77 @@ class TestLiquidityScalping(unittest.TestCase):
                 self.assertTrue(any("15m" in c.value for c in at.markdown))
         finally:
             os.chdir(orig_cwd)
+
+    def test_summarize_live_chart_levels_dynamic_call_put_wait(self):
+        # 1) Bullish sweep -> BUY CALL
+        df_15m = _build_ohlc(_bullish_trend_bars(30), freq="15min")
+        df_5m_buy = _build_ohlc(_bullish_smc_setup_bars(with_sweep=True), freq="5min")
+        res_buy = analyze_liquidity_scalping(df_5m_buy, df_5m_buy, df_15m)
+        hud_buy = summarize_live_chart_levels(res_buy, ltp=float(df_5m_buy["Close"].iloc[-1]), prefix="₹")
+        self.assertEqual(hud_buy["action_label"], "BUY CALL")
+        self.assertEqual(hud_buy["action_tone"], "bull")
+        self.assertIn("Sweep", hud_buy["liquidity_text"])
+        self.assertIn("₹", hud_buy["poi_text"])
+        self.assertIn("SL:", hud_buy["exit_sub"])
+
+        # 2) Wait state above POI -> WAIT with muted pending confirmation & projected trigger in subtext
+        df_5m_wait = _build_ohlc(_bullish_smc_setup_bars(with_sweep=False), freq="5min")
+        res_wait = analyze_liquidity_scalping(df_5m_wait, df_5m_wait, df_15m)
+        hud_wait = summarize_live_chart_levels(res_wait, ltp=float(df_5m_wait["Close"].iloc[-1]))
+        self.assertEqual(hud_wait["action_label"], "WAIT")
+        self.assertEqual(hud_wait["action_tone"], "wait")
+        self.assertEqual(hud_wait["buy_text"], "कन्फर्मेशन प्रलंबित")
+        self.assertIn("संभाव्य CALL", hud_wait["buy_sub"])
+        self.assertIn("SL:", hud_wait["exit_sub"])
+
+        # Mobile compact chart builder should remain valid JSON and declutter toolbox/pins
+        spec_m, _ = build_candlestick_echarts(df_5m_buy, "Mobile SMC", smc_analysis=res_buy, compact_mobile=True)
+        self.assertIsNotNone(spec_m)
+        self.assertFalse(spec_m["toolbox"]["show"])
+        self.assertGreaterEqual(len(spec_m["series"][0]["markArea"]["data"]), 1)
+
+        # Marathi Telegram formatting for BUY CALL and WAIT states
+        tg_buy = format_smc_telegram_message("NIFTY 50", "15m", float(df_5m_buy["Close"].iloc[-1]), hud_buy)
+        self.assertIn("BUY CALL @", tg_buy)
+        self.assertIn("Liquidity:", tg_buy)
+        self.assertIn("Exit (Target):", tg_buy)
+        self.assertIn("POI झोन:", tg_buy)
+
+        tg_wait = format_smc_telegram_message("NIFTY 50", "15m", float(df_5m_wait["Close"].iloc[-1]), hud_wait)
+        self.assertIn("प्रतीक्षा करा (WAIT", tg_wait)
+        self.assertIn("संभाव्य Exit:", tg_wait)
+
+        # 3) Bearish sweep -> BUY PUT
+        df_15m_bear = _build_ohlc(_bearish_trend_bars(30), freq="15min")
+        bear_bars = [
+            (209.0, 210.0, 207.5, 208.0),
+            (208.0, 208.5, 204.5, 205.0),
+            (205.0, 205.5, 200.0, 201.0),
+            (201.0, 204.5, 200.5, 204.0),
+            (204.0, 207.0, 203.5, 206.5),
+            (206.5, 208.5, 205.5, 207.5),
+            (207.5, 207.8, 204.5, 205.0),
+            (205.0, 205.2, 202.0, 202.5),
+            (202.5, 205.5, 202.2, 205.0),
+            (205.0, 206.8, 204.2, 206.0),
+            (205.0, 206.5, 204.6, 206.2),
+            (206.0, 206.2, 200.8, 201.0),
+            (201.0, 202.8, 195.5, 196.0),
+            (196.0, 196.5, 192.0, 192.5),
+            (192.5, 193.0, 189.5, 190.2),
+            (190.2, 194.0, 190.0, 193.5),
+            (193.5, 197.0, 193.0, 196.5),
+            (196.5, 200.5, 196.0, 200.0),
+            (200.0, 204.5, 199.5, 204.0),
+            (204.0, 207.2, 203.8, 205.4),
+            (205.4, 205.6, 201.2, 201.6),
+        ]
+        df_5m_bear = _build_ohlc(bear_bars, freq="5min")
+        res_sell = analyze_liquidity_scalping(df_5m_bear, df_5m_bear, df_15m_bear)
+        hud_sell = summarize_live_chart_levels(res_sell, ltp=float(df_5m_bear["Close"].iloc[-1]))
+        self.assertEqual(hud_sell["action_label"], "BUY PUT")
+        self.assertEqual(hud_sell["action_tone"], "bear")
+        self.assertIn("SL:", hud_sell["exit_sub"])
 
 
 if __name__ == "__main__":
