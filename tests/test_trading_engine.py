@@ -412,8 +412,10 @@ class TestAlfaTerminal(unittest.TestCase):
         os.chdir(PROJECT_DIR)
         try:
             with (
+                patch("angel_client.get_angel_connection_info", return_value={"configured": False, "package_installed": True, "ready": False, "connected": False, "last_error": ""}),
                 patch("data_fetcher.fetch_batch_ohlcv", side_effect=fake_batch),
                 patch("data_fetcher.fetch_live_chart_ohlcv", return_value=(df_5m.copy(), "Yahoo Finance")),
+                patch("data_fetcher.get_cached_angel_quotes", return_value={}),
                 patch("data_fetcher.get_cached_angel_pcr", return_value={}),
                 patch("data_fetcher.get_cached_news_pool", return_value=fake_news),
             ):

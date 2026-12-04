@@ -8,9 +8,12 @@ import pandas as pd
 import streamlit as st
 
 from angel_client import (
+    get_angel_connection_info,
     get_angel_status,
     get_nse_token_map,
+    get_smart_connect,
     load_telegram_credentials,
+    reset_angel_session,
     send_telegram_alert,
 )
 from charts import build_candlestick_echarts
@@ -18,6 +21,7 @@ from data_fetcher import (
     fetch_batch_ohlcv,
     fetch_live_chart_ohlcv,
     get_cached_angel_pcr,
+    get_cached_angel_quotes,
     get_cached_news_pool,
 )
 from news_engine import get_market_news_teji_mandi, match_stock_news_fast
@@ -99,14 +103,25 @@ with st.sidebar:
         st.rerun()
 
     st.divider()
-    angel_st = get_angel_status()
-    if angel_st["ready"]:
-        st.badge("Angel One: READY", icon=":material/verified:", color="green")
-    elif angel_st["configured"]:
+    angel_conn = get_angel_connection_info()
+    if angel_conn.get("connected"):
+        st.badge("Angel One: CONNECTED (Live)", icon=":material/verified:", color="green")
+    elif angel_conn.get("ready"):
+        st.badge("Angel One: Login Failed", icon=":material/warning:", color="orange")
+        if angel_conn.get("last_error"):
+            st.caption(f"कारण: {angel_conn['last_error']}")
+    elif angel_conn.get("configured"):
         st.badge("Angel One: Secrets OK (Install smartapi)", icon=":material/info:", color="yellow")
     else:
         st.badge("Data: Yahoo Finance (Free)", icon=":material/cloud:", color="blue")
         st.caption("Zero-delay चार्टसाठी `.streamlit/secrets.toml.example` पाहून Angel One keys ठेवू शकता.")
+
+    if angel_conn.get("ready"):
+        if st.button("Angel One Reconnect", icon=":material/power:", width="stretch"):
+            reset_angel_session()
+            get_smart_connect(force_refresh=True)
+            st.cache_data.clear()
+            st.rerun()
 
 h1, h2 = st.columns([3, 1], vertical_alignment="center")
 with h1:
@@ -140,20 +155,28 @@ def render_terminal_workspace() -> None:
         daily_map = fetch_batch_ohlcv(all_daily_tickers, period="1y", interval="1d", to_ist=False)
         intra_5m_map = fetch_batch_ohlcv(all_5m_tickers, period="5d", interval="5m", to_ist=True)
         intra_15m_map = fetch_batch_ohlcv(all_15m_tickers, period="15d", interval="15m", to_ist=True)
+        angel_quotes = get_cached_angel_quotes(
+            tuple(dict.fromkeys(("^NSEI", "^NSEBANK", "^INDIAVIX") + sector_tickers + stock_tickers))
+        )
         news_pool = get_cached_news_pool()
 
     news_market = get_market_news_teji_mandi(news_pool)
 
     macro_daily = {lbl: daily_map.get(tkr, pd.DataFrame()) for lbl, tkr in MACRO_MAP.items()}
-    macro_summary = compute_macro_and_mood(macro_daily, news_market, gold_duty_gst_factor=gold_factor)
+    macro_summary = compute_macro_and_mood(
+        macro_daily, news_market, gold_duty_gst_factor=gold_factor, live_quotes=angel_quotes
+    )
     macro = macro_summary["macro"]
     vix_val = macro_summary["vix_val"]
     market_mood = macro_summary["market_mood"]
     market_score = macro_summary["market_score"]
 
-    # Sector strength using today's intraday % change when available, else daily %
+    # Sector strength using Angel One live % change first, then today's intraday %, else daily %
     sector_change: dict[str, float] = {}
     for sec_name, sec_tkr in SECTOR_MAP.items():
+        if sec_tkr in angel_quotes and angel_quotes[sec_tkr].get("ltp", 0) > 0:
+            sector_change[sec_name] = float(angel_quotes[sec_tkr]["change"])
+            continue
         if sec_tkr in intra_5m_map and not intra_5m_map[sec_tkr].empty:
             lvl = extract_session_levels(intra_5m_map[sec_tkr])
             if lvl["today_pct"] != 0.0:
@@ -185,6 +208,8 @@ def render_terminal_workspace() -> None:
             session_status=session_status,
             now_ist=now_ist,
         )
+        if ticker in angel_quotes and angel_quotes[ticker].get("ltp", 0) > 0:
+            ir["price"] = float(angel_quotes[ticker]["ltp"])
         intraday_rows.append(ir)
         delivery_rows.append(dr)
 
@@ -200,6 +225,10 @@ def render_terminal_workspace() -> None:
         session_status=session_status,
         now_ist=now_ist,
     )
+    if "^NSEI" in angel_quotes and angel_quotes["^NSEI"].get("ltp", 0) > 0:
+        nifty_data["price"] = float(angel_quotes["^NSEI"]["ltp"])
+        nifty_data["change"] = float(angel_quotes["^NSEI"]["change"])
+
     bnifty_data = analyze_index_intraday(
         "BANK NIFTY",
         intra_5m_map.get("^NSEBANK", pd.DataFrame()),
@@ -209,6 +238,9 @@ def render_terminal_workspace() -> None:
         session_status=session_status,
         now_ist=now_ist,
     )
+    if "^NSEBANK" in angel_quotes and angel_quotes["^NSEBANK"].get("ltp", 0) > 0:
+        bnifty_data["price"] = float(angel_quotes["^NSEBANK"]["ltp"])
+        bnifty_data["change"] = float(angel_quotes["^NSEBANK"]["change"])
 
     tab_dash, tab_chart, tab_paper, tab_news = st.tabs(
         [

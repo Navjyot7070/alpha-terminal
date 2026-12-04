@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import threading
+import time as pytime
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -36,6 +38,14 @@ ANGEL_INTERVAL_MAP = {
     "5m": "FIVE_MINUTE",
     "15m": "FIFTEEN_MINUTE",
     "1d": "ONE_DAY",
+}
+
+_SESSION_LOCK = threading.Lock()
+_SESSION_STATE: dict = {
+    "client": None,
+    "login_date": None,
+    "login_ts": 0.0,
+    "last_error": "",
 }
 
 
@@ -139,25 +149,73 @@ def get_angel_status() -> dict:
     }
 
 
-@st.cache_resource(ttl="4h")
-def get_smart_connect():
-    """Create and cache an authenticated SmartConnect session."""
+def reset_angel_session() -> None:
+    """Clear the cached SmartConnect session so next call re-authenticates."""
+    with _SESSION_LOCK:
+        _SESSION_STATE["client"] = None
+        _SESSION_STATE["login_date"] = None
+        _SESSION_STATE["login_ts"] = 0.0
+        _SESSION_STATE["last_error"] = ""
+
+
+def get_smart_connect(force_refresh: bool = False):
+    """
+    Create and reuse an authenticated SmartConnect session.
+    Never caches failed (None) logins and automatically re-logins on a new IST day or after 4h.
+    """
     status = get_angel_status()
     if not status["ready"]:
         return None
-    creds = load_angel_credentials()
-    try:
-        import pyotp
-        from SmartApi import SmartConnect
 
-        smart = SmartConnect(api_key=creds["api_key"])
-        totp = pyotp.TOTP(creds["totp_secret"]).now()
-        resp = smart.generateSession(creds["client_code"], creds["pin"], totp)
-        if isinstance(resp, dict) and resp.get("status"):
-            return smart
-    except Exception:
-        pass
-    return None
+    now_ist = datetime.now(IST)
+    today = now_ist.date()
+    now_ts = pytime.time()
+
+    with _SESSION_LOCK:
+        client = _SESSION_STATE["client"]
+        same_day = _SESSION_STATE["login_date"] == today
+        fresh = (now_ts - float(_SESSION_STATE["login_ts"])) < 4 * 3600
+        if not force_refresh and client is not None and same_day and fresh:
+            return client
+
+        creds = load_angel_credentials()
+        last_err = ""
+        for attempt in range(2):
+            try:
+                import pyotp
+                from SmartApi import SmartConnect
+
+                smart = SmartConnect(api_key=creds["api_key"])
+                totp = pyotp.TOTP(creds["totp_secret"]).now()
+                resp = smart.generateSession(creds["client_code"], creds["pin"], totp)
+                if isinstance(resp, dict) and resp.get("status"):
+                    _SESSION_STATE["client"] = smart
+                    _SESSION_STATE["login_date"] = today
+                    _SESSION_STATE["login_ts"] = pytime.time()
+                    _SESSION_STATE["last_error"] = ""
+                    return smart
+                last_err = str((resp or {}).get("message") or "Login rejected")
+            except Exception as exc:
+                last_err = str(exc)[:120]
+            if attempt == 0:
+                pytime.sleep(0.4)
+
+        _SESSION_STATE["client"] = None
+        _SESSION_STATE["last_error"] = last_err
+        return None
+
+
+def get_angel_connection_info() -> dict:
+    """Return live Angel One session state (attempts login if credentials are ready)."""
+    st_info = get_angel_status()
+    if not st_info["ready"]:
+        return {**st_info, "connected": False, "last_error": "Credentials/package missing"}
+    client = get_smart_connect()
+    return {
+        **st_info,
+        "connected": client is not None,
+        "last_error": _SESSION_STATE.get("last_error", ""),
+    }
 
 
 @st.cache_data(ttl="12h", max_entries=2)
@@ -165,7 +223,6 @@ def get_nse_token_map() -> dict[str, dict[str, str]]:
     """Load NSE stock/index token map from local disk cache or Angel One ScripMaster."""
     token_map: dict[str, dict[str, str]] = dict(INDEX_TOKENS)
 
-    # Check disk cache (< 24h old) first to avoid downloading ~25MB JSON repeatedly
     if SCRIP_CACHE_PATH.exists():
         age = datetime.now().timestamp() - SCRIP_CACHE_PATH.stat().st_mtime
         if age < 86400:
@@ -213,11 +270,11 @@ def get_nse_token_map() -> dict[str, dict[str, str]]:
 
             if fut_candidates["NIFTY"]:
                 fut_candidates["NIFTY"].sort(key=lambda x: x[0])
-                exp_d, sym, tok, exp_s = fut_candidates["NIFTY"][0]
+                _, sym, tok, exp_s = fut_candidates["NIFTY"][0]
                 eq_map["^NSEI_FUT"] = {"exchange": "NFO", "symbol": sym, "token": tok, "expiry": exp_s}
             if fut_candidates["BANKNIFTY"]:
                 fut_candidates["BANKNIFTY"].sort(key=lambda x: x[0])
-                exp_d, sym, tok, exp_s = fut_candidates["BANKNIFTY"][0]
+                _, sym, tok, exp_s = fut_candidates["BANKNIFTY"][0]
                 eq_map["^NSEBANK_FUT"] = {"exchange": "NFO", "symbol": sym, "token": tok, "expiry": exp_s}
             for nm, key in [("NIFTY", "^NSEI_EXP"), ("BANKNIFTY", "^NSEBANK_EXP")]:
                 if opt_expiries[nm]:
@@ -233,24 +290,28 @@ def get_nse_token_map() -> dict[str, dict[str, str]]:
     return token_map
 
 
+def _is_token_expired_resp(resp: object) -> bool:
+    if not isinstance(resp, dict):
+        return False
+    code = str(resp.get("errorcode", "")).upper()
+    msg = str(resp.get("message", "")).lower()
+    return code in {"AG8001", "AG8002", "AB1010"} or "invalid token" in msg or "token" in msg and not resp.get("status")
+
+
 def fetch_angel_candles(
     ticker: str,
     interval: str = "5m",
     days: int = 5,
     to_ist: bool = True,
 ) -> pd.DataFrame:
-    """Fetch OHLCV historical/intraday candles from Angel One SmartAPI."""
+    """Fetch OHLCV historical/intraday candles from Angel One SmartAPI with auto-retry on expired token."""
     angel_iv = ANGEL_INTERVAL_MAP.get(interval)
     if not angel_iv:
         return pd.DataFrame()
 
-    smart = get_smart_connect()
-    if smart is None:
-        return pd.DataFrame()
-
     tmap = get_nse_token_map()
     info = tmap.get(ticker)
-    if not info:
+    if not info or not info.get("token"):
         return pd.DataFrame()
 
     now_ist = datetime.now(IST)
@@ -263,20 +324,84 @@ def fetch_angel_candles(
         "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
     }
 
-    try:
-        resp = smart.getCandleData(params)
-        if not isinstance(resp, dict) or not resp.get("status"):
+    for attempt in range(2):
+        smart = get_smart_connect(force_refresh=(attempt == 1))
+        if smart is None:
             return pd.DataFrame()
-        rows = resp.get("data") or []
-        if not rows:
-            return pd.DataFrame()
+        try:
+            resp = smart.getCandleData(params)
+            if isinstance(resp, dict) and resp.get("status"):
+                rows = resp.get("data") or []
+                if not rows:
+                    return pd.DataFrame()
+                df = pd.DataFrame(rows, columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
+                df["Datetime"] = pd.to_datetime(df["Datetime"])
+                df = df.set_index("Datetime")
+                return normalize_ohlcv(df, to_ist=to_ist)
+            if attempt == 0 and _is_token_expired_resp(resp):
+                continue
+        except Exception:
+            if attempt == 0:
+                pytime.sleep(0.35)
+                continue
+        break
+    return pd.DataFrame()
 
-        df = pd.DataFrame(rows, columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
-        df["Datetime"] = pd.to_datetime(df["Datetime"])
-        df = df.set_index("Datetime")
-        return normalize_ohlcv(df, to_ist=to_ist)
-    except Exception:
-        return pd.DataFrame()
+
+def fetch_angel_quotes(tickers: tuple[str, ...] | list[str]) -> dict[str, dict]:
+    """Batch-fetch exact live NSE LTP, Prev Close, and % Change in 1-2 API calls via getMarketData."""
+    smart = get_smart_connect()
+    if smart is None:
+        return {}
+
+    tmap = get_nse_token_map()
+    tok_to_ticker: dict[str, str] = {}
+    nse_tokens: list[str] = []
+    for tkr in tickers:
+        info = tmap.get(tkr)
+        if info and info.get("exchange") == "NSE" and info.get("token"):
+            tok = str(info["token"])
+            tok_to_ticker[tok] = tkr
+            nse_tokens.append(tok)
+
+    if not nse_tokens:
+        return {}
+
+    out: dict[str, dict] = {}
+    for i in range(0, len(nse_tokens), 50):
+        chunk = nse_tokens[i:i + 50]
+        try:
+            resp = smart.getMarketData("FULL", {"NSE": chunk})
+            if not isinstance(resp, dict) or not resp.get("status"):
+                if _is_token_expired_resp(resp):
+                    smart = get_smart_connect(force_refresh=True)
+                    if smart is not None:
+                        resp = smart.getMarketData("FULL", {"NSE": chunk})
+            if isinstance(resp, dict) and resp.get("status"):
+                fetched = (resp.get("data") or {}).get("fetched") or []
+                for row in fetched:
+                    tok = str(row.get("symbolToken", ""))
+                    tkr = tok_to_ticker.get(tok)
+                    if not tkr:
+                        continue
+                    ltp = float(row.get("ltp") or 0.0)
+                    prev_close = float(row.get("close") or 0.0)
+                    pct = float(row.get("percentChange") or 0.0)
+                    if pct == 0.0 and prev_close > 0 and ltp > 0:
+                        pct = round((ltp - prev_close) / prev_close * 100.0, 2)
+                    out[tkr] = {
+                        "ltp": round(ltp, 2),
+                        "prev_close": round(prev_close, 2),
+                        "change": round(pct, 2),
+                        "open": round(float(row.get("open") or 0.0), 2),
+                        "high": round(float(row.get("high") or 0.0), 2),
+                        "low": round(float(row.get("low") or 0.0), 2),
+                        "volume": int(row.get("tradeVolume") or 0),
+                        "feed_time": str(row.get("exchFeedTime") or ""),
+                    }
+        except Exception:
+            pass
+    return out
 
 
 def fetch_angel_pcr() -> dict[str, float]:

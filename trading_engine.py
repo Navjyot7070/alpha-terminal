@@ -51,7 +51,7 @@ STOCKS: dict[str, tuple[str, str]] = {
     "Wipro": ("WIPRO.NS", "IT"),
     "HCL Tech": ("HCLTECH.NS", "IT"),
     "Tech Mahindra": ("TECHM.NS", "IT"),
-    "LTIMindtree": ("LTIM.NS", "IT"),
+    "LTIMindtree": ("LTM.NS", "IT"),
     "Reliance": ("RELIANCE.NS", "ENERGY"),
     "ONGC": ("ONGC.NS", "ENERGY"),
     "Coal India": ("COALINDIA.NS", "ENERGY"),
@@ -406,11 +406,15 @@ def compute_macro_and_mood(
     macro_daily: dict[str, pd.DataFrame],
     news_market: dict,
     gold_duty_gst_factor: float = 1.0918,
+    live_quotes: dict[str, dict] | None = None,
 ) -> dict:
     """Compute macro metrics, Indian 24K Gold ₹/10g, India VIX status, and overall market mood."""
     macro: dict[str, dict] = {}
-    for label in MACRO_MAP:
+    for label, tkr in MACRO_MAP.items():
         p, c = pct_change_from_daily_df(macro_daily.get(label, pd.DataFrame()))
+        if live_quotes and tkr in live_quotes and live_quotes[tkr].get("ltp", 0) > 0:
+            p = round(float(live_quotes[tkr]["ltp"]), 2)
+            c = round(float(live_quotes[tkr]["change"]), 2)
         macro[label] = {"price": p, "change": c}
 
     gold_usd = macro.get("GOLD_USD", {}).get("price", 0.0)
