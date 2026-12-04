@@ -346,6 +346,18 @@ class TestAlfaTerminal(unittest.TestCase):
             self.assertIn("[angel_one]", content)
             self.assertIn('api_key = "demo_key"', content)
 
+    def test_load_angel_credentials_flexible_keys(self):
+        from angel_client import load_angel_credentials
+
+        flat_secrets = {
+            "ANGEL_API_KEY": "k1",
+            "ANGEL_CLIENT_CODE": "c1",
+            "ANGEL_PIN": 1234,
+            "ANGEL_TOTP_KEY": "t1",
+        }
+        res = load_angel_credentials(secrets_obj=flat_secrets)
+        self.assertEqual(res, {"api_key": "k1", "client_code": "c1", "pin": "1234", "totp_secret": "t1"})
+
     def test_theta_decay_and_six_pillar_option_verdict(self):
         from trading_engine import analyze_options_buyer_verdict, compute_option_theta_analysis
 

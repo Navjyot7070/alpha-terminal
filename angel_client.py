@@ -91,15 +91,33 @@ def sync_angel_env_to_secrets(
     return [k for k, v in kv.items() if v]
 
 
-def load_angel_credentials() -> dict[str, str]:
-    """Load Angel One credentials from st.secrets, with fallback to angelone.env."""
+def _extract_from_mapping(mapping: dict, aliases: tuple[str, ...]) -> str:
+    lower_map = {str(k).strip().lower(): str(v).strip() for k, v in mapping.items() if v is not None}
+    for key in aliases:
+        val = lower_map.get(key.lower(), "")
+        if val:
+            return val
+    return ""
+
+
+def load_angel_credentials(secrets_obj=None) -> dict[str, str]:
+    """Load Angel One credentials from st.secrets ([angel_one] or flat ANGEL_* keys), with fallback to angelone.env."""
     try:
-        cfg = st.secrets.get("angel_one", {})
+        sec = secrets_obj if secrets_obj is not None else st.secrets
+        sec_dict = dict(sec)
+        merged: dict = {}
+        for section in ("angel_one", "angelone", "ANGEL_ONE"):
+            if section in sec_dict and hasattr(sec_dict[section], "items"):
+                merged.update(dict(sec_dict[section]))
+        for k, v in sec_dict.items():
+            if not hasattr(v, "items"):
+                merged[k] = v
+
         creds = {
-            "api_key": str(cfg.get("api_key", "")),
-            "client_code": str(cfg.get("client_code", "")),
-            "pin": str(cfg.get("pin", "")),
-            "totp_secret": str(cfg.get("totp_secret", "")),
+            "api_key": _extract_from_mapping(merged, ("api_key", "angel_api_key")),
+            "client_code": _extract_from_mapping(merged, ("client_code", "angel_client_code", "client_id")),
+            "pin": _extract_from_mapping(merged, ("pin", "angel_pin", "mpin")),
+            "totp_secret": _extract_from_mapping(merged, ("totp_secret", "totp_key", "angel_totp_key", "angel_totp_secret", "totp")),
         }
         if all(creds.values()):
             return creds
@@ -108,20 +126,28 @@ def load_angel_credentials() -> dict[str, str]:
 
     kv = _parse_env_file()
     return {
-        "api_key": kv.get("ANGEL_API_KEY", ""),
-        "client_code": kv.get("ANGEL_CLIENT_CODE", ""),
-        "pin": kv.get("ANGEL_PIN", ""),
-        "totp_secret": kv.get("ANGEL_TOTP_KEY", ""),
+        "api_key": _extract_from_mapping(kv, ("ANGEL_API_KEY", "api_key")),
+        "client_code": _extract_from_mapping(kv, ("ANGEL_CLIENT_CODE", "client_code")),
+        "pin": _extract_from_mapping(kv, ("ANGEL_PIN", "pin")),
+        "totp_secret": _extract_from_mapping(kv, ("ANGEL_TOTP_KEY", "ANGEL_TOTP_SECRET", "totp_secret")),
     }
 
 
-def load_telegram_credentials() -> dict[str, str]:
+def load_telegram_credentials(secrets_obj=None) -> dict[str, str]:
     """Load Telegram bot credentials from st.secrets or angelone.env."""
     try:
-        cfg = st.secrets.get("telegram", {})
+        sec = secrets_obj if secrets_obj is not None else st.secrets
+        sec_dict = dict(sec)
+        merged: dict = {}
+        if "telegram" in sec_dict and hasattr(sec_dict["telegram"], "items"):
+            merged.update(dict(sec_dict["telegram"]))
+        for k, v in sec_dict.items():
+            if not hasattr(v, "items"):
+                merged[k] = v
+
         creds = {
-            "bot_token": str(cfg.get("bot_token", "")),
-            "chat_id": str(cfg.get("chat_id", "")),
+            "bot_token": _extract_from_mapping(merged, ("bot_token", "telegram_bot_token")),
+            "chat_id": _extract_from_mapping(merged, ("chat_id", "telegram_chat_id")),
         }
         if all(creds.values()):
             return creds
