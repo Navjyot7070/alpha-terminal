@@ -94,6 +94,24 @@ def build_candlestick_echarts(
     ema20 = [round(sf(v), 2) for v in plot_df["EMA20"]]
     vwap = [round(sf(v), 2) for v in plot_df["VWAP"]]
 
+    hover_bars = []
+    for idx_b, t_str in enumerate(times):
+        o_b, c_b, l_b, h_b = candles[idx_b]
+        hover_bars.append({
+            "t": t_str,
+            "o": o_b,
+            "h": h_b,
+            "l": l_b,
+            "c": c_b,
+            "e9": ema9[idx_b],
+            "e20": ema20[idx_b],
+            "vw": vwap[idx_b],
+        })
+    live_summary["ema9"] = ema9[-1] if ema9 else 0.0
+    live_summary["ema20"] = ema20[-1] if ema20 else 0.0
+    live_summary["vwap"] = vwap[-1] if vwap else 0.0
+    live_summary["hover_bars"] = hover_bars
+
     # Default visible window: last ~40 candles on mobile or ~75 candles on PC so candles stay crisp
     total_bars = len(times)
     vis_bars = 40 if compact_mobile else 75
@@ -388,33 +406,36 @@ def build_candlestick_echarts(
     spec = {
         "animation": False,
         "backgroundColor": "transparent",
-        "title": {
-            "text": title,
-            "left": 6,
-            "top": 2,
-            "textStyle": {"color": "#F8FAFC", "fontSize": 12 if compact_mobile else 14, "fontWeight": 600},
-        },
         "legend": {
             "data": ["Candles", "EMA9", "EMA20", "VWAP"],
-            "top": 25,
+            "top": 4,
             "left": 6,
             "itemWidth": 12,
-            "itemGap": 8,
+            "itemGap": 10,
             "textStyle": {"color": "#CBD5E1", "fontSize": 10 if compact_mobile else 11},
         },
         "tooltip": {
             "trigger": "axis",
-            "axisPointer": {"type": "cross"},
-            "confine": True,
-            "backgroundColor": "rgba(15, 23, 42, 0.94)",
-            "borderColor": "#334155",
-            "textStyle": {"color": "#F8FAFC", "fontSize": 11},
+            "showContent": False,
+            "axisPointer": {
+                "type": "cross",
+                "lineStyle": {"color": "#64748B", "width": 1, "type": "dashed"},
+                "crossStyle": {"color": "#64748B", "width": 1, "type": "dashed"},
+                "label": {
+                    "show": True,
+                    "backgroundColor": "#0B1325",
+                    "borderColor": "#38BDF8",
+                    "borderWidth": 1,
+                    "color": "#F8FAFC",
+                    "fontSize": 10,
+                },
+            },
         },
         "axisPointer": {"link": [{"xAxisIndex": "all"}]},
         "toolbox": {
             "show": not compact_mobile,
             "right": 12,
-            "top": 2,
+            "top": 0,
             "feature": {
                 "dataZoom": {"yAxisIndex": "none"},
                 "restore": {},
@@ -422,7 +443,7 @@ def build_candlestick_echarts(
             "iconStyle": {"borderColor": "#94A3B8"},
         },
         "grid": [
-            {"left": 8, "right": 58, "top": 54, "height": "60%"},
+            {"left": 8, "right": 58, "top": 32, "height": "63%"},
             {"left": 8, "right": 58, "top": "74%", "height": "14%"},
         ],
         "xAxis": [

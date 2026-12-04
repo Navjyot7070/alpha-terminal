@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v2 as st_v2
 
 from angel_client import (
     get_last_telegram_error,
@@ -21,6 +22,121 @@ from liquidity_scalping import (
     summarize_live_chart_levels,
 )
 from trading_engine import backtest_intraday_strategy, sf
+
+
+_NAVJYOT_OHLC_LEGEND = st_v2.component(
+    "navjyot_ohlc_legend",
+    html=(
+        '<div class="nj-ohlc-bar">'
+        '<span class="nj-title" data-role="title"></span>'
+        '<span class="nj-time" data-role="time"></span>'
+        '<span class="nj-kv">O <b data-role="o"></b></span>'
+        '<span class="nj-kv">H <b data-role="h"></b></span>'
+        '<span class="nj-kv">L <b data-role="l"></b></span>'
+        '<span class="nj-kv">C <b data-role="c"></b></span>'
+        '<span class="nj-sep">|</span>'
+        '<span class="nj-ema9">EMA9 <b data-role="e9"></b></span>'
+        '<span class="nj-ema20">EMA20 <b data-role="e20"></b></span>'
+        '<span class="nj-vwap">VWAP <b data-role="vw"></b></span>'
+        '</div>'
+    ),
+    css="""
+    .nj-ohlc-bar {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+        padding: 4px 10px; margin: 2px 0 4px 0; border-radius: 7px;
+        background: rgba(6, 13, 28, 0.90);
+        border: 1px solid rgba(56, 189, 248, 0.24);
+        font-family: 'JetBrains Mono', 'Consolas', monospace;
+        font-size: 11.5px; line-height: 1.35; color: #CBD5E1;
+    }
+    .nj-title { font-weight: 700; color: #F8FAFC; margin-right: 2px; }
+    .nj-time { color: #7DD3FC; font-size: 11px; margin-right: 4px; }
+    .nj-kv b { font-weight: 700; }
+    .nj-sep { color: #334155; }
+    .nj-ema9 b { color: #38BDF8; }
+    .nj-ema20 b { color: #FACC15; }
+    .nj-vwap b { color: #A78BFA; }
+    """,
+    js="""
+    export default function(component) {
+        const { data, parentElement } = component;
+        const bars = (data && data.bars) || [];
+        if (!bars.length) return;
+        const setTxt = (role, val, clr) => {
+            const el = parentElement.querySelector('[data-role="' + role + '"]');
+            if (!el) return;
+            el.textContent = val;
+            if (clr) el.style.color = clr;
+        };
+        const fmt = (n) => Number(n).toLocaleString('en-IN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+        const renderBar = (b) => {
+            if (!b) return;
+            const clr = b.c >= b.o ? '#4ADE80' : '#F87171';
+            const chg = b.c - b.o;
+            const pct = b.o ? (chg / b.o) * 100 : 0;
+            const sign = chg >= 0 ? '+' : '';
+            setTxt('title', (data && data.title) || '');
+            setTxt('time', b.t || '');
+            setTxt('o', fmt(b.o), clr);
+            setTxt('h', fmt(b.h), clr);
+            setTxt('l', fmt(b.l), clr);
+            setTxt('c', fmt(b.c) + ' (' + sign + pct.toFixed(2) + '%)', clr);
+            setTxt('e9', fmt(b.e9));
+            setTxt('e20', fmt(b.e20));
+            setTxt('vw', fmt(b.vw));
+        };
+        renderBar(bars[bars.length - 1]);
+
+        const findChart = (el) => {
+            const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+            let cur = fk ? el[fk] : null;
+            for (let step = 0; cur && step < 10; step++, cur = cur.return) {
+                let ms = cur.memoizedState;
+                while (ms) {
+                    const v = ms.memoizedState;
+                    if (v && typeof v === 'object' && typeof v.on === 'function' && typeof v.getOption === 'function') {
+                        return v;
+                    }
+                    ms = ms.next;
+                }
+            }
+            return null;
+        };
+
+        let tries = 0;
+        const bind = () => {
+            const box = parentElement.closest('[data-testid="stVerticalBlock"]');
+            const ec = box ? box.querySelector('[data-testid="stEChartsChart"]') : null;
+            if (ec) {
+                ec.__njBars = bars;
+                ec.__njRender = renderBar;
+            }
+            const inst = ec ? findChart(ec) : null;
+            if (!inst) {
+                if (++tries < 30) setTimeout(bind, 120);
+                return;
+            }
+            if (ec.__njBound) return;
+            ec.__njBound = true;
+            inst.on('updateAxisPointer', (ev) => {
+                const info = ev && ev.axesInfo && ev.axesInfo[0];
+                const curBars = ec.__njBars || [];
+                const fn = ec.__njRender;
+                if (fn && info && typeof info.value === 'number' && curBars[info.value]) {
+                    fn(curBars[info.value]);
+                }
+            });
+            inst.on('globalout', () => {
+                const curBars = ec.__njBars || [];
+                const fn = ec.__njRender;
+                if (fn && curBars.length) fn(curBars[curBars.length - 1]);
+            });
+        };
+        bind();
+    }
+    """,
+    isolate_styles=False,
+)
 
 
 def render_chart_tab(
@@ -134,12 +250,17 @@ def render_chart_tab(
                 data_src=data_src,
             )
 
-            st.echarts_chart(
-                spec,
-                height=390 if mobile_chart else 560,
-                key=f"echarts_{chosen_ticker}_{tf}_{'m' if mobile_chart else 'd'}",
-                alt=f"{chosen_name} {tf} interactive candlestick chart with zoom, scroll, EMA9, EMA20, VWAP, patterns and volume",
-            )
+            with st.container():
+                _NAVJYOT_OHLC_LEGEND(
+                    data={"title": f"{chosen_name} ({tf})", "bars": live_ohlc.get("hover_bars", [])},
+                    key=f"nj_ohlc_{chosen_ticker}_{tf}_{'m' if mobile_chart else 'd'}",
+                )
+                st.echarts_chart(
+                    spec,
+                    height=390 if mobile_chart else 560,
+                    key=f"echarts_{chosen_ticker}_{tf}_{'m' if mobile_chart else 'd'}",
+                    alt=f"{chosen_name} {tf} interactive candlestick chart with zoom, scroll, EMA9, EMA20, VWAP, patterns and volume",
+                )
 
             m1, m2, m3, m4 = st.columns(4)
             m1.metric(

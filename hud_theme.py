@@ -49,11 +49,26 @@ section[data-testid="stSidebar"] {
     position: relative;
 }
 
-[data-testid="stMetricValue"] {
+[data-testid="stMetricValue"],
+[data-testid="stMetricValue"] > div {
     font-family: 'JetBrains Mono', 'Consolas', monospace !important;
     font-variant-numeric: tabular-nums;
-    letter-spacing: -0.02em;
+    font-size: clamp(1.02rem, 1.45vw, 1.42rem) !important;
+    line-height: 1.25 !important;
+    letter-spacing: -0.03em !important;
     color: #F8FAFC !important;
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: unset !important;
+}
+
+[data-testid="stMetricDelta"],
+[data-testid="stMetricDelta"] > div {
+    font-family: 'JetBrains Mono', 'Consolas', monospace !important;
+    font-size: 0.76rem !important;
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: unset !important;
 }
 
 [data-testid="stMetricLabel"] {
@@ -114,10 +129,22 @@ div[data-testid="stVerticalBlockBorderWrapper"] > div[data-testid="stVerticalBlo
     100% { background-position: 200% 0; }
 }
 
+header[data-testid="stHeader"] {
+    background: rgba(4, 8, 18, 0.72) !important;
+    backdrop-filter: blur(8px);
+}
+
+.main .block-container,
+[data-testid="stMainBlockContainer"],
+[data-testid="stAppViewContainer"] .block-container {
+    padding-top: 3.75rem !important;
+}
+
 @media (max-width: 768px) {
     .main .block-container,
+    [data-testid="stMainBlockContainer"],
     [data-testid="stAppViewContainer"] .block-container {
-        padding: 0.55rem 0.65rem 1.8rem 0.65rem !important;
+        padding: 3.45rem 0.65rem 1.8rem 0.65rem !important;
     }
     [data-testid="stMetric"] {
         padding: 7px 9px !important;
@@ -158,6 +185,7 @@ def render_jarvis_scanner_header(is_live: bool, time_str: str, session_label: st
         f"""
 <style>
 .jarvis-hdr {{
+    box-sizing:border-box; width:100%; max-width:100%;
     display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;
     padding:12px 16px; margin-bottom:8px; border-radius:12px;
     background: linear-gradient(135deg, rgba(8, 17, 36, 0.96) 0%, rgba(13, 27, 52, 0.90) 60%, rgba(6, 13, 26, 0.96) 100%);
@@ -165,24 +193,29 @@ def render_jarvis_scanner_header(is_live: bool, time_str: str, session_label: st
     box-shadow: 0 0 28px rgba(0, 240, 255, 0.08), inset 0 1px 0 rgba(0, 240, 255, 0.22);
     position:relative; overflow:hidden;
 }}
+.jarvis-left {{ display:flex; align-items:center; gap:12px; min-width:0; flex:1 1 240px; }}
+.jarvis-txt {{ min-width:0; flex:1; }}
 .jarvis-logo-box {{ width:62px; height:62px; flex-shrink:0; position:relative; }}
 .jarvis-title {{
-    font-family:'Orbitron','JetBrains Mono',sans-serif; font-size:1.32rem; font-weight:800;
-    letter-spacing:0.06em; color:#F8FAFC; text-shadow:0 0 14px rgba(0, 240, 255, 0.35);
+    font-family:'Orbitron','JetBrains Mono',sans-serif; font-size:1.30rem; font-weight:800; line-height:1.22;
+    letter-spacing:0.05em; color:#F8FAFC; text-shadow:0 0 14px rgba(0, 240, 255, 0.35);
+    overflow-wrap:anywhere; word-break:break-word;
 }}
-.jarvis-sub {{ font-size:0.82rem; color:#94A3B8; margin-top:2px; }}
+.jarvis-sub {{ font-size:0.82rem; color:#94A3B8; margin-top:2px; overflow-wrap:anywhere; }}
 .jarvis-tele {{
+    box-sizing:border-box; max-width:100%;
     display:flex; flex-direction:column; align-items:flex-end; gap:3px;
     padding:7px 11px; border-radius:8px; background:rgba(4, 9, 20, 0.72);
     border:1px solid rgba(56, 189, 248, 0.25);
 }}
 @media (max-width: 680px) {{
     .jarvis-hdr {{ padding:9px 11px; gap:8px; }}
-    .jarvis-logo-box {{ width:42px; height:42px; }}
-    .jarvis-title {{ font-size:1.0rem; }}
+    .jarvis-left {{ gap:9px; flex:1 1 100%; }}
+    .jarvis-logo-box {{ width:40px; height:40px; }}
+    .jarvis-title {{ font-size:0.95rem; letter-spacing:0.02em; }}
     .jarvis-sub {{ display:none; }}
     .jarvis-tele {{
-        width:100%; flex-direction:row; align-items:center; justify-content:space-between;
+        width:100%; flex-direction:row; flex-wrap:wrap; align-items:center; justify-content:space-between;
         padding:5px 8px;
     }}
     .jarvis-sess {{ display:none; }}
@@ -193,7 +226,7 @@ def render_jarvis_scanner_header(is_live: bool, time_str: str, session_label: st
       background: linear-gradient(90deg, transparent, #00F0FF, #38BDF8, transparent);
       background-size:200% 100%; animation: hudScanLine 4s linear infinite;"></div>
 
-  <div style="display:flex; align-items:center; gap:12px;">
+  <div class="jarvis-left">
     <div class="jarvis-logo-box">
       <svg viewBox="0 0 100 100" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg">
         <defs>
@@ -230,7 +263,7 @@ def render_jarvis_scanner_header(is_live: bool, time_str: str, session_label: st
       </svg>
     </div>
 
-    <div>
+    <div class="jarvis-txt">
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
         <span class="jarvis-title">NAVJYOT TERMINAL <span style="color:#00F0FF;">// V5</span></span>
         <span style="font-family:'JetBrains Mono',monospace; font-size:0.64rem; font-weight:700;
