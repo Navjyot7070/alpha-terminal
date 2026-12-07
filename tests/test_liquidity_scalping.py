@@ -410,6 +410,62 @@ class TestLiquidityScalping(unittest.TestCase):
         self.assertIn("🔴🔴🔴", tg_put)
         self.assertIn("BUY PUT @", tg_put)
 
+    def test_background_scanner_sends_once_and_respects_market_hours(self):
+        import tempfile
+        from datetime import datetime
+        import background_scanner as bs
+
+        df_15m = _build_ohlc(_bullish_trend_bars(30), freq="15min")
+        df_5m = _build_ohlc(_bullish_smc_setup_bars(with_sweep=True), freq="5min")
+        sent_msgs: list[str] = []
+
+        def fake_fetch(ticker, interval="5m"):
+            return (df_5m.copy() if interval == "5m" else df_15m.copy()), "MockFeed"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_p = Path(tmpdir) / "tg_cache.json"
+            with (
+                patch.object(bs, "_fetch_uncached", side_effect=fake_fetch),
+                patch.object(bs, "load_telegram_credentials", return_value={"bot_token": "tok", "chat_id": "123"}),
+                patch.object(bs, "send_telegram_alert", side_effect=lambda m: sent_msgs.append(m) or True),
+            ):
+                # Closed market hour -> skipped
+                closed_dt = datetime(2026, 12, 7, 20, 0, tzinfo=IST)
+                res_closed = bs.scan_once(
+                    watchlist=(("NIFTY 50", "^NSEI", ""),),
+                    timeframes=("5m",),
+                    force=False,
+                    now_ist=closed_dt,
+                    cache_path=cache_p,
+                )
+                self.assertEqual(res_closed, [])
+                self.assertEqual(len(sent_msgs), 0)
+
+                # Live market hour -> sends once, deduplicates second run
+                live_dt = datetime(2026, 12, 7, 10, 30, tzinfo=IST)
+                res1 = bs.scan_once(
+                    watchlist=(("NIFTY 50", "^NSEI", ""),),
+                    timeframes=("5m",),
+                    force=False,
+                    now_ist=live_dt,
+                    cache_path=cache_p,
+                )
+                self.assertEqual(len(res1), 1)
+                self.assertTrue(res1[0]["sent"])
+                self.assertEqual(len(sent_msgs), 1)
+                self.assertIn("Navjyot Garad", sent_msgs[0])
+                self.assertIn("BUY CALL @", sent_msgs[0])
+
+                res2 = bs.scan_once(
+                    watchlist=(("NIFTY 50", "^NSEI", ""),),
+                    timeframes=("5m",),
+                    force=False,
+                    now_ist=live_dt,
+                    cache_path=cache_p,
+                )
+                self.assertFalse(res2[0]["sent"])
+                self.assertEqual(len(sent_msgs), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

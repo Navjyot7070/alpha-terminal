@@ -1,0 +1,34 @@
+name: Navjyot Terminal SMC Telegram Scanner
+
+on:
+  schedule:
+    # Mon-Fri every 5 min around NSE hours (03:45 - 10:05 UTC == 09:15 - 15:35 IST)
+    - cron: '*/5 3-10 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Restore Telegram dedup cache
+        uses: actions/cache@v4
+        with:
+          path: telegram_sent_cache.json
+          key: smc-tg-cache-${{ github.run_id }}
+          restore-keys: |
+            smc-tg-cache-
+      - name: Run SMC scanner cycle
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_KEY: ${{ secrets.ANGEL_TOTP_KEY }}
+        run: python background_scanner.py --once --max-age-mins 25

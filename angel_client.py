@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import threading
 import time as pytime
+import tomllib
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -113,11 +115,28 @@ def _extract_from_mapping(mapping: dict, aliases: tuple[str, ...]) -> str:
     return ""
 
 
-def load_angel_credentials(secrets_obj=None) -> dict[str, str]:
-    """Load Angel One credentials from st.secrets ([angel_one] or flat ANGEL_* keys), with fallback to angelone.env."""
+def _load_secrets_dict(secrets_obj=None) -> dict:
+    """Read secrets from st.secrets, with direct TOML fallback when running outside Streamlit."""
+    if secrets_obj is not None:
+        return dict(secrets_obj)
     try:
-        sec = secrets_obj if secrets_obj is not None else st.secrets
-        sec_dict = dict(sec)
+        d = dict(st.secrets)
+        if d:
+            return d
+    except Exception:
+        pass
+    if DEFAULT_SECRETS_PATH.exists():
+        try:
+            return tomllib.loads(DEFAULT_SECRETS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def load_angel_credentials(secrets_obj=None) -> dict[str, str]:
+    """Load Angel One credentials from st.secrets / secrets.toml, os.environ, or angelone.env."""
+    try:
+        sec_dict = _load_secrets_dict(secrets_obj)
         merged: dict = {}
         for section in ("angel_one", "angelone", "ANGEL_ONE"):
             if section in sec_dict and hasattr(sec_dict[section], "items"):
@@ -137,7 +156,7 @@ def load_angel_credentials(secrets_obj=None) -> dict[str, str]:
     except Exception:
         pass
 
-    kv = _parse_env_file()
+    kv = {**_parse_env_file(), **os.environ}
     return {
         "api_key": _extract_from_mapping(kv, ("ANGEL_API_KEY", "api_key")),
         "client_code": _extract_from_mapping(kv, ("ANGEL_CLIENT_CODE", "client_code")),
@@ -147,10 +166,9 @@ def load_angel_credentials(secrets_obj=None) -> dict[str, str]:
 
 
 def load_telegram_credentials(secrets_obj=None) -> dict[str, str]:
-    """Load Telegram bot credentials from st.secrets or angelone.env."""
+    """Load Telegram bot credentials from st.secrets / secrets.toml, os.environ, or angelone.env."""
     try:
-        sec = secrets_obj if secrets_obj is not None else st.secrets
-        sec_dict = dict(sec)
+        sec_dict = _load_secrets_dict(secrets_obj)
         merged: dict = {}
         if "telegram" in sec_dict and hasattr(sec_dict["telegram"], "items"):
             merged.update(dict(sec_dict["telegram"]))
@@ -166,10 +184,10 @@ def load_telegram_credentials(secrets_obj=None) -> dict[str, str]:
             return creds
     except Exception:
         pass
-    kv = _parse_env_file()
+    kv = {**_parse_env_file(), **os.environ}
     return {
-        "bot_token": kv.get("TELEGRAM_BOT_TOKEN", ""),
-        "chat_id": kv.get("TELEGRAM_CHAT_ID", ""),
+        "bot_token": _extract_from_mapping(kv, ("TELEGRAM_BOT_TOKEN", "bot_token")),
+        "chat_id": _extract_from_mapping(kv, ("TELEGRAM_CHAT_ID", "chat_id")),
     }
 
 
