@@ -50,9 +50,6 @@ inject_jarvis_hud_css()
 # =========================================================
 # HEADER & SIDEBAR CONTROLS
 # =========================================================
-hdr_now_ist = datetime.now(IST)
-hdr_session_status = get_market_session_status(hdr_now_ist)
-
 with st.sidebar:
     st.badge("👤 Navjyot Garad", icon=":material/verified:", color="blue")
     st.subheader("सेटिंग्ज व स्कॅन कंट्रोल", anchor=False)
@@ -112,11 +109,19 @@ with st.sidebar:
         st.badge("Telegram: Keys Not Set", icon=":material/notifications_off:", color="yellow")
         st.caption("Cloud/Local Secrets मध्ये `[telegram]` `bot_token` व `chat_id` ठेवा.")
 
-render_jarvis_scanner_header(
-    is_live=hdr_session_status["is_live_market"],
-    time_str=hdr_now_ist.strftime("%d-%m-%Y %H:%M:%S IST"),
-    session_label=hdr_session_status["label"],
-)
+@st.fragment(run_every=30)
+def _render_live_hud_header() -> None:
+    """Keep the top HUD clock and LIVE/STANDBY market status fresh independently of chart/batch fragments."""
+    hdr_now_ist = datetime.now(IST)
+    hdr_session_status = get_market_session_status(hdr_now_ist)
+    render_jarvis_scanner_header(
+        is_live=hdr_session_status["is_live_market"],
+        time_str=hdr_now_ist.strftime("%d-%m-%Y %H:%M:%S IST"),
+        session_label=hdr_session_status["label"],
+    )
+
+
+_render_live_hud_header()
 
 run_every = 60 if refresh_choice == "60s" else (120 if refresh_choice == "120s" else None)
 
