@@ -9,11 +9,23 @@ import streamlit as st
 def render_news_tab(*, idf: pd.DataFrame, news_market: dict) -> None:
     """Render Tab 4: Market News & Stock-Specific Sentiment."""
     st.subheader("शेअर बाजार बातम्या व तेजी-मंदी (Word-Boundary Engine)", anchor=False)
+    global_sum = news_market.get("global_summary", "")
     st.info(
         f"आजचा एकत्रित बातमी कल: **{news_market['mood']}** "
-        f"(News Score: {news_market['raw_score']:+d}) | Sources: Moneycontrol, Economic Times, Mint, Google News",
-        title="मार्केट बातमी कल",
+        f"(News Score: {news_market['raw_score']:+d}) | Sources: Moneycontrol, Economic Times, Mint, Google News (India + US/Global)"
+        + (f"\n\n{global_sum}" if global_sum else ""),
+        title="मार्केट व जागतिक बातमी कल",
     )
+
+    war_alerts = news_market.get("war_alerts") or []
+    if war_alerts:
+        with st.expander(f"🌍 US / जागतिक व युद्ध-तणाव (Geopolitical) बातम्या ({len(war_alerts)})", expanded=False):
+            for w_item in war_alerts[:12]:
+                tag = "🟢 तेजी" if w_item["delta"] > 0 else ("🔴 धोका/मंदी" if w_item["delta"] < 0 else "🟡 तटस्थ")
+                if w_item.get("link"):
+                    st.markdown(f"- {tag} **[{w_item['source']}]** [{w_item['title']}]({w_item['link']})")
+                else:
+                    st.markdown(f"- {tag} **[{w_item['source']}]** {w_item['title']}")
 
     ncol1, ncol2 = st.columns([3, 2])
     with ncol1:

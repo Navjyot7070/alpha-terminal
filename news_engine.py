@@ -15,6 +15,7 @@ POSITIVE_WORDS = [
     "strong", "upgrade", "upgraded", "record", "high", "buy", "bullish", "outperform",
     "wins", "win", "won", "order", "orders", "expansion", "approval", "approved",
     "positive", "soar", "soars", "soared", "jump", "jumps", "jumped", "boost", "dividend",
+    "ceasefire", "truce", "stimulus",
 ]
 
 NEGATIVE_WORDS = [
@@ -23,6 +24,8 @@ NEGATIVE_WORDS = [
     "underperform", "fraud", "probe", "decline", "declines", "declined", "miss", "misses",
     "missed", "cut", "cuts", "negative", "lawsuit", "debt", "warning", "crash", "tumble",
     "tumbles", "slump", "slumps", "plunge", "plunges", "penalty", "fine",
+    "war", "conflict", "missile", "airstrike", "sanctions", "tariff", "tariffs",
+    "recession", "escalation", "tensions", "crisis", "invasion", "blockade",
 ]
 
 # Phrases evaluated before single-word scoring to prevent cancellation or inversion.
@@ -35,7 +38,16 @@ PHRASE_OVERRIDES: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"\b(?:bag|bags|bagged|wins|won|secures|secured)\s+order\b", re.I), 2),
     (re.compile(r"\bno\s+(?:fall|drop|decline|loss)\b", re.I), 1),
     (re.compile(r"\bprice\s+cut\b", re.I), -1),
+    (re.compile(r"\b(?:rate\s+cut|dovish\s+fed|peace\s+(?:deal|talks)|ceasefire\s+deal)\b", re.I), 2),
+    (re.compile(r"\b(?:rate\s+hike|hawkish\s+fed|trade\s+war|military\s+strike)\b", re.I), -2),
+    (re.compile(r"\bgeopolitical\s+(?:tension|tensions|risk|crisis)\b", re.I), -2),
+    (re.compile(r"\b(?:crude\s+)?oil\s+(?:spikes|surges|jumps|soars)\b", re.I), -2),
 ]
+
+_WAR_RISK_RE = re.compile(
+    r"\b(?:war|conflict|missile|airstrike|sanctions|tariff|tariffs|invasion|blockade|geopolitical|ceasefire|trade\s+war)\b",
+    re.I,
+)
 
 _POS_PATTERNS = [re.compile(rf"\b{re.escape(w)}\b", re.I) for w in POSITIVE_WORDS]
 _NEG_PATTERNS = [re.compile(rf"\b{re.escape(w)}\b", re.I) for w in NEGATIVE_WORDS]
@@ -120,7 +132,7 @@ def score_headline(text: str) -> int:
     return phrase_score + pos - neg
 
 
-def fetch_rss_items(url: str, source_name: str, limit: int = 15) -> list[dict]:
+def fetch_rss_items(url: str, source_name: str, limit: int = 15, region: str = "INDIA") -> list[dict]:
     """Fetch and parse RSS items safely."""
     headers = {"User-Agent": "Mozilla/5.0"}
     out: list[dict] = []
@@ -137,6 +149,7 @@ def fetch_rss_items(url: str, source_name: str, limit: int = 15) -> list[dict]:
                     "title": title,
                     "link": link,
                     "source": source_name,
+                    "region": region,
                     "delta": score_headline(title),
                 })
     except Exception:
@@ -145,19 +158,33 @@ def fetch_rss_items(url: str, source_name: str, limit: int = 15) -> list[dict]:
 
 
 def fetch_all_news_pool() -> list[dict]:
-    """Fetch deduplicated headlines across Google News and Indian financial RSS feeds."""
+    """Fetch deduplicated headlines across Indian financial RSS and US/Global/War Google News feeds."""
     all_items: list[dict] = []
-    gnews_url = (
+    gnews_india = (
         "https://news.google.com/rss/search?q="
         + quote("Nifty Sensex NSE stock market India when:1d")
         + "&hl=en-IN&gl=IN&ceid=IN:en"
     )
-    tasks = [("Google News", gnews_url, 18)] + [
-        (src, url, 18) for src, url in RSS_FEEDS.items()
+    gnews_us = (
+        "https://news.google.com/rss/search?q="
+        + quote("Wall Street S&P 500 Nasdaq Fed interest rate stock market when:1d")
+        + "&hl=en-US&gl=US&ceid=US:en"
+    )
+    gnews_war_global = (
+        "https://news.google.com/rss/search?q="
+        + quote("geopolitical war conflict tariff crude oil global markets when:1d")
+        + "&hl=en-US&gl=US&ceid=US:en"
+    )
+    tasks = [
+        ("Google News", gnews_india, 18, "INDIA"),
+        ("US / Fed Market", gnews_us, 12, "GLOBAL"),
+        ("Global / War Risk", gnews_war_global, 12, "GLOBAL"),
+    ] + [
+        (src, url, 18, "INDIA") for src, url in RSS_FEEDS.items()
     ]
 
-    with ThreadPoolExecutor(max_workers=5) as ex:
-        futs = [ex.submit(fetch_rss_items, url, src, lim) for src, url, lim in tasks]
+    with ThreadPoolExecutor(max_workers=7) as ex:
+        futs = [ex.submit(fetch_rss_items, url, src, lim, reg) for src, url, lim, reg in tasks]
         for fut in as_completed(futs):
             all_items.extend(fut.result())
 
@@ -172,8 +199,13 @@ def fetch_all_news_pool() -> list[dict]:
 
 
 def get_market_news_teji_mandi(pool: list[dict]) -> dict:
-    """Aggregate overall market news mood in Marathi + English."""
+    """Aggregate overall Indian + US/Global + War-risk news mood in Marathi."""
     raw_score = sum(x["delta"] for x in pool)
+    global_items = [x for x in pool if x.get("region") == "GLOBAL"]
+    global_score = sum(x["delta"] for x in global_items)
+    war_alerts = [x for x in pool if _WAR_RISK_RE.search(x.get("title", ""))]
+    neg_war_count = sum(1 for x in war_alerts if x.get("delta", 0) < 0)
+
     if raw_score >= 4:
         mood = "तेजी (BULLISH)"
         adj = 2
@@ -183,7 +215,26 @@ def get_market_news_teji_mandi(pool: list[dict]) -> dict:
     else:
         mood = "तटस्थ / मिश्र (NEUTRAL)"
         adj = 0
-    return {"mood": mood, "adj": adj, "raw_score": raw_score, "items": pool}
+
+    if neg_war_count >= 2 or global_score <= -4:
+        global_summary = f"⚠️ जागतिक व युद्ध/तणाव धोका जास्त (Global Score {global_score:+d}, {len(war_alerts)} जागतिक अलर्ट्स)"
+    elif global_score >= 3:
+        global_summary = f"🟢 US व जागतिक बातम्या सकारात्मक (Global Score {global_score:+d})"
+    elif global_score <= -2:
+        global_summary = f"🟠 US व जागतिक बातम्या कमकुवत (Global Score {global_score:+d})"
+    else:
+        global_summary = f"🟡 US व जागतिक बातम्या मिश्र/स्थिर (Global Score {global_score:+d})"
+
+    return {
+        "mood": mood,
+        "adj": adj,
+        "raw_score": raw_score,
+        "global_score": global_score,
+        "global_items": global_items,
+        "war_alerts": war_alerts,
+        "global_summary": global_summary,
+        "items": pool,
+    }
 
 
 def _build_stock_patterns(name: str, ticker: str) -> list[re.Pattern[str]]:

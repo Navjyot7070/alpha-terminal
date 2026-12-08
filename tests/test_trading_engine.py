@@ -523,6 +523,22 @@ class TestAlfaTerminal(unittest.TestCase):
         )
         self.assertEqual(ir_nq["score"], ir_base["score"] + 1)
 
+    def test_global_war_and_us_fed_news_scoring(self):
+        from news_engine import get_market_news_teji_mandi
+
+        self.assertLess(score_headline("Middle East war escalation pushes crude oil spikes higher"), 0)
+        self.assertLess(score_headline("US trade war tariff threat hits global equities"), 0)
+        self.assertGreater(score_headline("Fed rate cut and ceasefire deal spark market rally"), 0)
+
+        pool = [
+            {"title": "Geopolitical tension and war escalation rattle markets", "link": "", "source": "Global / War Risk", "region": "GLOBAL", "delta": -3},
+            {"title": "US tariff sanctions deepen crude oil crisis", "link": "", "source": "US / Fed Market", "region": "GLOBAL", "delta": -3},
+        ]
+        nm = get_market_news_teji_mandi(pool)
+        self.assertEqual(len(nm["war_alerts"]), 2)
+        self.assertEqual(nm["global_score"], -6)
+        self.assertIn("युद्ध", nm["global_summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -473,12 +473,23 @@ def compute_macro_and_mood(
             "निर्णयासाठी घरगुती Nifty/Bank Nifty ट्रेंड व VIX मुख्य ठरतील."
         )
 
+    global_news_summary = str(news_market.get("global_summary") or "")
+    war_alerts = news_market.get("war_alerts") or []
+    neg_war_hits = sum(1 for x in war_alerts if x.get("delta", 0) < 0)
+    if neg_war_hits >= 2:
+        score -= 1
+        reasons.append("⚠️ जागतिक/युद्ध तणाव बातम्या")
+
+    if global_news_summary:
+        us_india_summary = f"{us_india_summary}\n\n{global_news_summary}"
+
     us_impact = {
         "us_score": us_score,
         "us_mood": us_mood,
         "sp500_chg": sp500_chg,
         "nasdaq_chg": nasdaq_chg,
         "dow_chg": dow_chg,
+        "war_alert_count": len(war_alerts),
         "summary": us_india_summary,
     }
 
