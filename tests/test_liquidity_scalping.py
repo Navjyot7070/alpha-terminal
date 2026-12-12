@@ -254,6 +254,7 @@ class TestLiquidityScalping(unittest.TestCase):
                 self.assertTrue(any("Liquidity Scalping" in m.value for m in at.markdown))
                 self.assertTrue(any("15m View" in m.value for m in at.markdown))
                 self.assertTrue(any("5m View" in m.value for m in at.markdown))
+                self.assertTrue(any("15m हा मुख्य Context" in str(c.value) for c in at.caption))
                 self.assertTrue(any("15m + 5m Aligned" in str(getattr(el, "body", "") or getattr(el, "value", "")) for el in list(at.get("html")) + list(at.markdown)))
         finally:
             os.chdir(orig_cwd)
@@ -333,6 +334,7 @@ class TestLiquidityScalping(unittest.TestCase):
                 self.assertTrue(any("Liquidity Scalping" in m.value for m in at.markdown))
                 self.assertTrue(any("15m View" in m.value for m in at.markdown))
                 self.assertTrue(any("5m View" in m.value for m in at.markdown))
+                self.assertTrue(any("15m हा मुख्य Context" in str(c.value) for c in at.caption))
                 self.assertTrue(any("15m + 5m Aligned" in str(getattr(el, "body", "") or getattr(el, "value", "")) for el in list(at.get("html")) + list(at.markdown)))
                 self.assertTrue(any("15m" in c.value for c in at.markdown))
         finally:
@@ -462,6 +464,8 @@ class TestLiquidityScalping(unittest.TestCase):
                 self.assertEqual(len(sent_msgs), 1)
                 self.assertIn("Navjyot Garad", sent_msgs[0])
                 self.assertIn("BUY CALL @", sent_msgs[0])
+                self.assertIn("15m + 5m Aligned", sent_msgs[0])
+                self.assertIn("Valid Pullback", sent_msgs[0])
 
                 res2 = bs.scan_once(
                     watchlist=(("NIFTY 50", "^NSEI", ""),),
@@ -472,6 +476,35 @@ class TestLiquidityScalping(unittest.TestCase):
                 )
                 self.assertFalse(res2[0]["sent"])
                 self.assertEqual(len(sent_msgs), 1)
+
+                # Trap risk must NOT trigger a background Telegram BUY alert
+                trap_5m = _build_ohlc(
+                    _bullish_trend_bars(24)
+                    + [
+                        (121.0, 130.0, 120.0, 129.0),
+                        (129.0, 129.5, 123.0, 124.0),
+                        (124.0, 127.0, 123.5, 126.0),
+                        (126.0, 126.5, 121.5, 122.0),
+                    ],
+                    freq="5min",
+                )
+                with patch.object(
+                    bs,
+                    "_fetch_uncached",
+                    side_effect=lambda t, interval="5m": (trap_5m.copy() if interval == "5m" else df_15m.copy(), "MockFeed"),
+                ):
+                    res_trap = bs.scan_once(
+                        watchlist=(("NIFTY 50", "^NSEI", ""),),
+                        timeframes=("5m",),
+                        force=False,
+                        now_ist=live_dt,
+                        cache_path=cache_p,
+                    )
+                    self.assertEqual(len(res_trap), 1)
+                    self.assertFalse(res_trap[0]["sent"])
+                    self.assertTrue(res_trap[0]["trap_risk"])
+                    self.assertEqual(res_trap[0]["action"], "WAIT / Caution")
+                    self.assertEqual(len(sent_msgs), 1)
 
     def test_valid_vs_invalid_pullback_eqh_eql_and_fake_choch_trap(self):
         # 1) Uptrend: Inside bar & Pin bar do NOT validate pullback unless highest-high candle's low breaks
@@ -576,6 +609,19 @@ class TestLiquidityScalping(unittest.TestCase):
         self.assertEqual(len(live_ohlc["hover_bars"]), len(df_5m))
         for hb in live_ohlc["hover_bars"]:
             self.assertTrue({"t", "o", "h", "l", "c", "e9", "e20", "vw"} <= set(hb.keys()))
+
+        # Chart labels cleanliness: no Inside Bar clutter, <= 2 POI zones with compact label formatter
+        mp_names = {mp.get("name") for mp in spec["series"][0]["markPoint"]["data"]}
+        self.assertNotIn("Inside Bar", mp_names)
+        self.assertLessEqual(len(spec["series"][0]["markArea"]["data"]), 2)
+
+        # WAIT Action & Exit context includes sweep/close guidance
+        df_5m_wait = _build_ohlc(_bullish_smc_setup_bars(with_sweep=False), freq="5min")
+        res_wait2 = analyze_liquidity_scalping(df_5m_wait, df_5m_wait, df_15m, timeframe="5m")
+        hud_wait2 = summarize_live_chart_levels(res_wait2, ltp=float(df_5m_wait["Close"].iloc[-1]))
+        self.assertIn("Sweep", hud_wait2["buy_sub"])
+        self.assertIn("Close", hud_wait2["buy_sub"])
+        self.assertIn("Confirm", hud_wait2["exit_sub"])
 
 
 if __name__ == "__main__":

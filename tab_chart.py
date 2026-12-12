@@ -415,14 +415,18 @@ def render_chart_tab(
                         st.warning(smc_analysis["status_label"], title="Waiting State")
 
                     # Dedicated 15m Context View & 5m Execution View
+                    st.caption(
+                        "🧭 **नियम:** **15m हा मुख्य Context** (Liquidity EQH/EQL, POI व Swing Pullback दिशा) आहे, "
+                        "तर **5m हा Lower-TF Execution Check** (Sweep + Confirmation Candle + Fake CHoCH Trap तपासणी) आहे."
+                    )
                     v15 = smc_analysis.get("view_15m") or {}
                     v5 = smc_analysis.get("view_5m") or {}
                     col_15m, col_5m = st.columns(2)
                     with col_15m:
                         with st.container(border=True):
-                            st.markdown("##### 🔭 15m View — मुख्य Liquidity, POI & Pullback Context")
+                            st.markdown("##### 🔭 15m View — मुख्य HTF Context (Liquidity, POI & Pullback)")
                             pb15 = v15.get("pullback") or {}
-                            pb15_lbl = pb15.get("label") or "प्रलंबित"
+                            pb15_lbl = f"15m {pb15.get('label') or 'प्रलंबित'}"
                             pb15_clr = "green" if pb15.get("validity") == "VALID" else ("orange" if pb15.get("validity") == "INVALID" else "gray")
                             b15_1, b15_2 = st.columns(2)
                             b15_1.badge(f"15m: {v15.get('trend', 'NEUTRAL')}", color="green" if v15.get("trend") == "BULLISH" else ("red" if v15.get("trend") == "BEARISH" else "yellow"))
@@ -453,13 +457,13 @@ def render_chart_tab(
                             else:
                                 st.markdown("**📦 15m POI (OB+FVG):** ताजा OB/FVG प्रतीक्षेत")
 
-                            st.caption(f"🔄 **Pullback Context:** {pb15.get('detail') or v15.get('reason', '')}")
+                            st.caption(f"🔄 **15m Context Pullback:** {pb15.get('detail') or v15.get('reason', '')}")
 
                     with col_5m:
                         with st.container(border=True):
-                            st.markdown("##### ⚡ 5m View — Sweep, Confirmation & Pullback Trap Check")
+                            st.markdown("##### ⚡ 5m View — Lower-TF Sweep, Confirm & Trap Check")
                             pb5 = v5.get("pullback") or {}
-                            pb5_lbl = pb5.get("label") or "प्रलंबित"
+                            pb5_lbl = f"5m {pb5.get('label') or 'प्रलंबित'}"
                             pb5_clr = "green" if pb5.get("validity") == "VALID" else ("red" if pb5.get("trap_risk") else ("orange" if pb5.get("validity") == "INVALID" else "gray"))
                             b5_1, b5_2, b5_3 = st.columns(3)
                             b5_1.badge(f"5m: {v5.get('trend', 'NEUTRAL')}", color="green" if v5.get("trend") == "BULLISH" else ("red" if v5.get("trend") == "BEARISH" else "yellow"))
@@ -481,11 +485,11 @@ def render_chart_tab(
 
                             if v5.get("trap_risk") or pb5.get("trap_risk"):
                                 st.markdown(
-                                    f"**🚨 Pullback Trap Check:** ⚠️ **Invalid Pullback Trap Risk** — "
+                                    f"**🚨 5m Trap Check:** ⚠️ **Invalid Pullback Trap Risk** — "
                                     f"{pb5.get('trap_reason') or 'WAIT / Caution पाळा'}"
                                 )
                             else:
-                                st.caption(f"🛡️ **Pullback Trap Check:** {pb5.get('detail') or v5.get('reason', '')}")
+                                st.caption(f"🛡️ **5m Pullback & Trap Check:** {pb5.get('detail') or v5.get('reason', '')}")
 
                     step_rows = [
                         {

@@ -16,6 +16,35 @@ def _fmt_chart_time(ts: object, times: list[str], fallback: str) -> str:
     return lbl if lbl in times else fallback
 
 
+_COMPACT_PATTERNS: dict[str, str] = {
+    "Bullish Engulfing": "Engulf ↑",
+    "Bearish Engulfing": "Engulf ↓",
+    "Bullish Marubozu": "Marubozu ↑",
+    "Bearish Marubozu": "Marubozu ↓",
+    "Morning Star": "M.Star ↑",
+    "Evening Star": "E.Star ↓",
+    "Three White Soldiers": "3 Soldiers ↑",
+    "Three Black Crows": "3 Crows ↓",
+    "Piercing Line": "Piercing ↑",
+    "Dark Cloud Cover": "Dark Cloud ↓",
+    "Hammer": "Hammer",
+    "Shooting Star": "Shooting ★",
+}
+
+
+def _compact_poi_label(label: str, zone_type: str, bias: str) -> str:
+    """Keep on-chart POI zone tags concise so zones and candles remain uncluttered."""
+    if "OB+FVG" in label:
+        return "⭐ POI (OB+FVG+Liq)" if "+Liq" in label else "⭐ POI (OB+FVG)"
+    arrow = "↑" if bias == "BULLISH" else "↓"
+    liq = "+Liq" if "+Liq" in label else ""
+    if zone_type == "OB":
+        return f"OB {arrow}{liq}"
+    if zone_type == "FVG":
+        return f"FVG {arrow}{liq}"
+    return f"POI {arrow}"
+
+
 def build_candlestick_echarts(
     df_raw: pd.DataFrame,
     title: str,
@@ -141,7 +170,7 @@ def build_candlestick_echarts(
                     "lineStyle": {"color": clr, "type": "dotted", "width": 1.3},
                     "label": {"formatter": f"{lbl} {val:,.1f}", "position": "insideEndTop", "color": clr, "fontSize": 10},
                 })
-    if not compact_mobile:
+    if not compact_mobile and not smc_analysis:
         for lbl, val, clr in [("PDH", pdh, "#94A3B8"), ("PDL", pdl, "#64748B")]:
             if val > 0:
                 mark_lines.append({
@@ -153,20 +182,29 @@ def build_candlestick_echarts(
 
     # SMC Liquidity Scalping overlays: POI zones (markArea), Liquidity Pools, BOS, Sweep & Management lines
     mark_areas = []
+    occupied_x: set[str] = set()
     if smc_analysis:
         end_x = times[-1]
-        for z in smc_analysis.get("poi_zones", []):
+        zones_to_draw = (smc_analysis.get("poi_zones") or [])[:2]
+        for z_i, z in enumerate(zones_to_draw):
             start_x = _fmt_chart_time(z.get("time"), times, times[0])
             is_bull = z.get("bias") == "BULLISH"
             is_hp = bool(z.get("is_high_prob"))
             if is_hp:
-                fill = "rgba(16, 185, 129, 0.22)" if is_bull else "rgba(244, 63, 94, 0.22)"
+                fill = "rgba(16, 185, 129, 0.20)" if is_bull else "rgba(244, 63, 94, 0.20)"
                 border = "#34D399" if is_bull else "#FB7185"
                 txt_clr = "#6EE7B7" if is_bull else "#FDA4AF"
             else:
-                fill = "rgba(56, 189, 248, 0.14)" if is_bull else "rgba(251, 146, 60, 0.14)"
+                fill = "rgba(56, 189, 248, 0.13)" if is_bull else "rgba(251, 146, 60, 0.13)"
                 border = "#38BDF8" if is_bull else "#FB923C"
                 txt_clr = "#BAE6FD" if is_bull else "#FED7AA"
+
+            disp_lbl = _compact_poi_label(
+                str(z.get("label", "")),
+                str(z.get("zone_type", "")),
+                str(z.get("bias", "")),
+            )
+            lbl_pos = "insideTopLeft" if z_i == 0 else "insideBottomRight"
 
             mark_areas.append([
                 {
@@ -181,11 +219,12 @@ def build_candlestick_echarts(
                     },
                     "label": {
                         "show": True,
-                        "position": "insideTopLeft",
+                        "formatter": disp_lbl,
+                        "position": lbl_pos,
                         "color": txt_clr,
-                        "fontSize": 10,
-                        "backgroundColor": "rgba(11, 15, 25, 0.72)",
-                        "padding": [2, 4],
+                        "fontSize": 9.5,
+                        "backgroundColor": "rgba(11, 15, 25, 0.78)",
+                        "padding": [1, 4],
                         "borderRadius": 3,
                     },
                 },
@@ -196,8 +235,8 @@ def build_candlestick_echarts(
             ])
 
         struct = smc_analysis.get("structure") or {}
-        eqh_list = (struct.get("eqh") or [])[-1 if compact_mobile else -2 :]
-        eql_list = (struct.get("eql") or [])[-1 if compact_mobile else -2 :]
+        eqh_list = (struct.get("eqh") or [])[-1:]
+        eql_list = (struct.get("eql") or [])[-1:]
         for eq in eqh_list:
             mark_lines.append({
                 "yAxis": round(float(eq["price"]), 2),
@@ -230,6 +269,19 @@ def build_candlestick_echarts(
                 "label": {"formatter": f"SSL {ssl['price']:,.1f}", "position": "insideStartBottom", "color": "#7DD3FC", "fontSize": 10},
             })
 
+        # Add PDH/PDL only when well separated from existing SMC lines to avoid left-edge overlap
+        if not compact_mobile:
+            existing_y = [float(m["yAxis"]) for m in mark_lines]
+            min_sep = max(ltp * 0.0012, 1.0)
+            for lbl, val, clr in [("PDH", pdh, "#94A3B8"), ("PDL", pdl, "#64748B")]:
+                if val > 0 and all(abs(float(val) - y) > min_sep for y in existing_y):
+                    mark_lines.append({
+                        "yAxis": round(float(val), 2),
+                        "name": lbl,
+                        "lineStyle": {"color": clr, "type": "dotted", "width": 1.0},
+                        "label": {"formatter": f"{lbl} {val:,.1f}", "position": "insideMiddleTop", "color": clr, "fontSize": 9.5},
+                    })
+
         if smc_setup:
             setup_lines = [
                 (f"SMC {smc_setup['side']}", f"{smc_setup['side']} {smc_setup['entry']:,.1f}", smc_setup["entry"], "#38BDF8", "solid"),
@@ -250,108 +302,33 @@ def build_candlestick_echarts(
                         "label": {"formatter": disp, "position": "insideEndTop", "color": clr, "fontSize": 10},
                     })
 
-    # Pattern markPoints directly on candles (capped to latest 6 non-overlapping patterns, hidden in mobile mode)
+    # Reserve SMC marker timestamps first so candle patterns never collide with BOS/Sweep/Entry pins
     mark_points = []
-    if show_pattern_pins and not compact_mobile:
-        pat_candidates = [
-            (i_bar, r)
-            for i_bar, (_, r) in enumerate(plot_df.iterrows())
-            if str(r.get("Pattern", "") or "") not in ("", "Doji")
-        ][-6:]
-        for i_bar, r in pat_candidates:
-            pat = str(r.get("Pattern", "") or "")
-            bias = str(r.get("Pattern_Bias", "") or "")
-            if not pat or pat == "Doji":
-                continue
-            t_lbl = times[i_bar]
-            if bias == "BULL":
-                mark_points.append({
-                    "name": pat,
-                    "coord": [t_lbl, round(sf(r["Low"]), 2)],
-                    "value": pat,
-                    "symbol": "triangle",
-                    "symbolSize": 12,
-                    "symbolOffset": [0, 11],
-                    "itemStyle": {"color": "#4ADE80"},
-                    "label": {
-                        "show": True,
-                        "position": "bottom",
-                        "color": "#4ADE80",
-                        "backgroundColor": "rgba(11, 15, 25, 0.88)",
-                        "borderColor": "#14532D",
-                        "borderWidth": 1,
-                        "borderRadius": 4,
-                        "padding": [2, 5],
-                        "fontSize": 10,
-                    },
-                })
-            elif bias == "BEAR":
-                mark_points.append({
-                    "name": pat,
-                    "coord": [t_lbl, round(sf(r["High"]), 2)],
-                    "value": pat,
-                    "symbol": "triangle",
-                    "symbolRotate": 180,
-                    "symbolSize": 12,
-                    "symbolOffset": [0, -11],
-                    "itemStyle": {"color": "#F87171"},
-                    "label": {
-                        "show": True,
-                        "position": "top",
-                        "color": "#F87171",
-                        "backgroundColor": "rgba(11, 15, 25, 0.88)",
-                        "borderColor": "#7F1D1D",
-                        "borderWidth": 1,
-                        "borderRadius": 4,
-                        "padding": [2, 5],
-                        "fontSize": 10,
-                    },
-                })
-            elif pat == "Inside Bar":
-                mark_points.append({
-                    "name": pat,
-                    "coord": [t_lbl, round(sf(r["High"]), 2)],
-                    "value": pat,
-                    "symbol": "diamond",
-                    "symbolSize": 10,
-                    "symbolOffset": [0, -10],
-                    "itemStyle": {"color": "#FACC15"},
-                    "label": {
-                        "show": True,
-                        "position": "top",
-                        "color": "#FACC15",
-                        "backgroundColor": "rgba(11, 15, 25, 0.88)",
-                        "borderColor": "#713F12",
-                        "borderWidth": 1,
-                        "borderRadius": 4,
-                        "padding": [2, 5],
-                        "fontSize": 10,
-                    },
-                })
-
     if smc_analysis:
         active_bos = smc_analysis.get("active_bos")
         if active_bos and active_bos.get("time") is not None:
             bos_x = _fmt_chart_time(active_bos["time"], times, "")
             if bos_x:
+                occupied_x.add(bos_x)
                 is_bull_bos = active_bos.get("bias") == "BULLISH"
                 mark_points.append({
                     "name": active_bos["label"],
                     "coord": [bos_x, round(float(active_bos["price"]), 2)],
                     "value": active_bos["label"],
                     "symbol": "pin",
-                    "symbolSize": 22,
+                    "symbolSize": 20,
+                    "symbolOffset": [0, -6 if is_bull_bos else 6],
                     "itemStyle": {"color": "#22D3EE" if is_bull_bos else "#F472B6"},
                     "label": {
                         "show": True,
                         "position": "top" if is_bull_bos else "bottom",
                         "color": "#CFFAFE" if is_bull_bos else "#FCE7F3",
-                        "backgroundColor": "rgba(11, 15, 25, 0.9)",
+                        "backgroundColor": "rgba(11, 15, 25, 0.92)",
                         "borderColor": "#0891B2" if is_bull_bos else "#BE185D",
                         "borderWidth": 1,
                         "borderRadius": 4,
                         "padding": [2, 5],
-                        "fontSize": 10,
+                        "fontSize": 9.5,
                     },
                 })
 
@@ -360,14 +337,16 @@ def build_candlestick_echarts(
             sw_x = _fmt_chart_time(sweep.get("sweep_time"), times, "")
             cf_x = _fmt_chart_time(sweep.get("confirm_time"), times, "")
             is_buy_sw = (smc_setup or {}).get("side") == "BUY"
+            same_bar_confirm = bool(sw_x and cf_x and sw_x == cf_x)
             if sw_x:
+                occupied_x.add(sw_x)
                 mark_points.append({
                     "name": "Liquidity Sweep",
                     "coord": [sw_x, round(float(sweep["sweep_price"]), 2)],
                     "value": "⚡ Sweep",
                     "symbol": "diamond",
-                    "symbolSize": 13,
-                    "symbolOffset": [0, 13 if is_buy_sw else -13],
+                    "symbolSize": 12,
+                    "symbolOffset": [0, 14 if is_buy_sw else -14],
                     "itemStyle": {"color": "#FACC15"},
                     "label": {
                         "show": True,
@@ -378,28 +357,93 @@ def build_candlestick_echarts(
                         "borderWidth": 1,
                         "borderRadius": 4,
                         "padding": [2, 5],
-                        "fontSize": 10,
+                        "fontSize": 9.5,
                     },
                 })
             if cf_x and smc_setup:
+                occupied_x.add(cf_x)
                 mark_points.append({
                     "name": f"SMC {smc_setup['side']}",
                     "coord": [cf_x, round(float(smc_setup["entry"]), 2)],
                     "value": f"SMC {smc_setup['side']}",
                     "symbol": "arrow",
-                    "symbolSize": 14,
+                    "symbolSize": 13,
                     "symbolRotate": 0 if is_buy_sw else 180,
-                    "symbolOffset": [0, 16 if is_buy_sw else -16],
+                    "symbolOffset": [0, -18 if same_bar_confirm and is_buy_sw else (18 if same_bar_confirm else (16 if is_buy_sw else -16))],
                     "itemStyle": {"color": "#22C55E" if is_buy_sw else "#EF4444"},
                     "label": {
                         "show": True,
-                        "position": "bottom" if is_buy_sw else "top",
+                        "position": "top" if same_bar_confirm and is_buy_sw else ("bottom" if same_bar_confirm else ("bottom" if is_buy_sw else "top")),
                         "color": "#FFFFFF",
                         "backgroundColor": "#15803D" if is_buy_sw else "#B91C1C",
                         "borderRadius": 4,
-                        "padding": [3, 6],
-                        "fontSize": 10,
+                        "padding": [2, 6],
+                        "fontSize": 9.5,
                         "fontWeight": 600,
+                    },
+                })
+
+    # Clean, well-spaced Pattern markPoints (skip noisy Inside Bar/Doji, keep >= 5 bars apart, cap at 3)
+    if show_pattern_pins and not compact_mobile:
+        pat_candidates = [
+            (i_bar, r)
+            for i_bar, (_, r) in enumerate(plot_df.iterrows())
+            if str(r.get("Pattern", "") or "") not in ("", "Doji", "Inside Bar")
+            and times[i_bar] not in occupied_x
+        ]
+        selected_pats: list[tuple[int, object]] = []
+        for i_bar, r in reversed(pat_candidates):
+            if all(abs(i_bar - sel_idx) >= 5 for sel_idx, _ in selected_pats):
+                selected_pats.append((i_bar, r))
+                if len(selected_pats) >= 3:
+                    break
+
+        for i_bar, r in reversed(selected_pats):
+            pat = str(r.get("Pattern", "") or "")
+            bias = str(r.get("Pattern_Bias", "") or "")
+            short_pat = _COMPACT_PATTERNS.get(pat, pat)
+            t_lbl = times[i_bar]
+            if bias == "BULL":
+                mark_points.append({
+                    "name": pat,
+                    "coord": [t_lbl, round(sf(r["Low"]), 2)],
+                    "value": short_pat,
+                    "symbol": "triangle",
+                    "symbolSize": 10,
+                    "symbolOffset": [0, 10],
+                    "itemStyle": {"color": "#4ADE80"},
+                    "label": {
+                        "show": True,
+                        "position": "bottom",
+                        "color": "#4ADE80",
+                        "backgroundColor": "rgba(11, 15, 25, 0.85)",
+                        "borderColor": "#14532D",
+                        "borderWidth": 1,
+                        "borderRadius": 3,
+                        "padding": [1, 4],
+                        "fontSize": 9.5,
+                    },
+                })
+            elif bias == "BEAR":
+                mark_points.append({
+                    "name": pat,
+                    "coord": [t_lbl, round(sf(r["High"]), 2)],
+                    "value": short_pat,
+                    "symbol": "triangle",
+                    "symbolRotate": 180,
+                    "symbolSize": 10,
+                    "symbolOffset": [0, -10],
+                    "itemStyle": {"color": "#F87171"},
+                    "label": {
+                        "show": True,
+                        "position": "top",
+                        "color": "#F87171",
+                        "backgroundColor": "rgba(11, 15, 25, 0.85)",
+                        "borderColor": "#7F1D1D",
+                        "borderWidth": 1,
+                        "borderRadius": 3,
+                        "padding": [1, 4],
+                        "fontSize": 9.5,
                     },
                 })
 

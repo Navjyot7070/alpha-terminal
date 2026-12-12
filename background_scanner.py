@@ -120,7 +120,7 @@ def scan_once(
             action = hud["action_label"]
             sent = False
 
-            if action in {"BUY CALL", "BUY PUT"}:
+            if action in {"BUY CALL", "BUY PUT"} and not hud.get("trap_risk"):
                 confirm_raw = (smc.get("sweep") or {}).get("confirm_time")
                 confirm_ts = str(confirm_raw or "")
                 sig_key = f"{ticker}|{tf}|{action}|{confirm_ts}"
@@ -137,15 +137,27 @@ def scan_once(
                     if send_telegram_alert(msg):
                         mark_telegram_key_sent(sig_key, cache_path=cache_path)
                         sent = True
-                        logger.info("SENT Telegram [%s %s]: %s @ %s", name, tf, action, hud["buy_text"])
+                        logger.info("SENT Telegram [%s %s]: %s @ %s (%s)", name, tf, action, hud["buy_text"], hud.get("alignment_status", ""))
                     else:
                         logger.error("FAILED Telegram [%s %s]: %s", name, tf, get_last_telegram_error())
                 else:
                     logger.info("Already sent %s (%s) %s — deduplicated.", name, tf, confirm_ts)
             else:
-                logger.info("%s (%s) [%s/%s]: %s (LTP %.2f)", name, tf, src_5m, src_15m, action, ltp)
+                pb_info = "TRAP RISK" if hud.get("trap_risk") else (hud.get("pullback_label") or "-")
+                logger.info(
+                    "%s (%s) [%s/%s]: %s | %s | Pullback: %s (LTP %.2f)",
+                    name, tf, src_5m, src_15m, action, hud.get("alignment_status", ""), pb_info, ltp,
+                )
 
-            results.append({"name": name, "ticker": ticker, "tf": tf, "action": action, "sent": sent})
+            results.append({
+                "name": name,
+                "ticker": ticker,
+                "tf": tf,
+                "action": action,
+                "alignment": hud.get("alignment_status", ""),
+                "trap_risk": bool(hud.get("trap_risk")),
+                "sent": sent,
+            })
 
     return results
 

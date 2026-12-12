@@ -1570,13 +1570,21 @@ def summarize_live_chart_levels(
         action_label = "WAIT / Caution"
         action_tone = "caution"
         buy_text = "Invalid Pullback Trap Risk"
-        buy_sub = str(
-            pullback.get("trap_reason")
-            or "Structure Break/CHoCH हा Invalid Pullback वर आहे — एंट्री टाळा"
-        )[:68]
+        brk_lvl = pullback.get("break_level")
+        if brk_lvl:
+            buy_sub = f"सावधान: {prefix}{float(brk_lvl):,.2f} ब्रेक व कन्फर्म Close पर्यंत WAIT"
+        else:
+            buy_sub = str(
+                pullback.get("trap_reason")
+                or "Structure Break/CHoCH हा Invalid Pullback वर आहे — एंट्री टाळा"
+            )[:68]
         if bsl_val is not None and ssl_val is not None:
             exit_text = f"{prefix}{bsl_val:,.2f} / {prefix}{ssl_val:,.2f}"
-            exit_sub = "वरील BSL / खालील SSL (Caution)"
+            exit_sub = (
+                f"वैध Pullback ({prefix}{float(brk_lvl):,.2f}) + Sweep नंतर SL/Target"
+                if brk_lvl
+                else "वरील BSL / खालील SSL (Caution)"
+            )
         else:
             exit_text = "—"
             exit_sub = "वैध Pullback प्रलंबित"
@@ -1599,8 +1607,13 @@ def summarize_live_chart_levels(
             proj_1_2 = round(proj_buy + 2.0 * proj_risk, 2)
             cand_targets = sorted(v for v in (eqh_prices + sh_prices) if v >= proj_buy + 1.5 * proj_risk)
             proj_target = round(cand_targets[0], 2) if cand_targets else proj_1_2
+            sw_ref = (
+                ssl_val
+                if (ssl_val is not None and active_poi["low"] - atr * 0.5 <= ssl_val <= active_poi["high"] + atr * 0.5)
+                else float(active_poi["low"])
+            )
             buy_text = "कन्फर्मेशन प्रलंबित"
-            buy_sub = f"संभाव्य CALL ~{prefix}{proj_buy:,.2f} (Sweep+Confirm नंतर)"
+            buy_sub = f"संभाव्य CALL ~{prefix}{proj_buy:,.2f} | {prefix}{sw_ref:,.2f} खाली Sweep + Bullish Close पहा"
         else:
             proj_buy = float(active_poi["low"])
             proj_sl = round(float(active_poi["high"]) + max(atr * 0.25, proj_buy * 0.0005), 2)
@@ -1608,22 +1621,42 @@ def summarize_live_chart_levels(
             proj_1_2 = round(proj_buy - 2.0 * proj_risk, 2)
             cand_targets = sorted((v for v in (eql_prices + sl_prices) if v <= proj_buy - 1.5 * proj_risk), reverse=True)
             proj_target = round(cand_targets[0], 2) if cand_targets else proj_1_2
+            sw_ref = (
+                bsl_val
+                if (bsl_val is not None and active_poi["low"] - atr * 0.5 <= bsl_val <= active_poi["high"] + atr * 0.5)
+                else float(active_poi["high"])
+            )
             buy_text = "कन्फर्मेशन प्रलंबित"
-            buy_sub = f"संभाव्य PUT ~{prefix}{proj_buy:,.2f} (Sweep+Confirm नंतर)"
+            buy_sub = f"संभाव्य PUT ~{prefix}{proj_buy:,.2f} | {prefix}{sw_ref:,.2f} वर Sweep + Bearish Close पहा"
 
         exit_text = f"{prefix}{proj_target:,.2f}"
-        exit_sub = f"1:2: {prefix}{proj_1_2:,.2f} | SL: {prefix}{proj_sl:,.2f}"
+        exit_sub = f"1:2: {prefix}{proj_1_2:,.2f} | SL: {prefix}{proj_sl:,.2f} (Confirm नंतर)"
     else:
         action_label = "WAIT"
         action_tone = "wait"
         buy_text = "सेटअप प्रतिक्षेत"
-        buy_sub = str(mtf.get("reason") or "15m + 5m Align ची वाट पहा")[:54]
+        if smc_analysis.get("status") == "NO_TRADE_CONFLICT":
+            if bsl_val is not None and ssl_val is not None:
+                buy_sub = f"Mixed — {prefix}{bsl_val:,.2f} वर / {prefix}{ssl_val:,.2f} खाली Sweep+Close पहा"
+            else:
+                buy_sub = "15m + 5m एकाच दिशेला Close होईपर्यंत WAIT"
+        elif mtf.get("bias") == "BULLISH" and ssl_val is not None:
+            buy_sub = f"POI व {prefix}{ssl_val:,.2f} जवळ Sweep + Bullish Close पहा"
+        elif mtf.get("bias") == "BEARISH" and bsl_val is not None:
+            buy_sub = f"POI व {prefix}{bsl_val:,.2f} जवळ Sweep + Bearish Close पहा"
+        else:
+            buy_sub = "नवीन POI जवळ Sweep + Confirm Close प्रतीक्षेत"
+
         if bsl_val is not None and ssl_val is not None:
             exit_text = f"{prefix}{bsl_val:,.2f} / {prefix}{ssl_val:,.2f}"
-            exit_sub = "वरील BSL / खालील SSL स्तर"
+            exit_sub = (
+                f"संभाव्य Target: {bsl_tag} / {ssl_tag} (15m+5m Align नंतर)"
+                if smc_analysis.get("status") == "NO_TRADE_CONFLICT"
+                else "Confirm Close नंतर Sweep SL व Next Liquidity Target"
+            )
         else:
             exit_text = "—"
-            exit_sub = "नवीन स्विंग पातळी प्रलंबित"
+            exit_sub = "Align व Sweep नंतरच SL/Target"
 
     return {
         "liquidity_text": liquidity_text,
@@ -1651,7 +1684,7 @@ def format_smc_telegram_message(
     prefix: str = "",
 ) -> str:
     """
-    Format the live SMC chart analysis (Liquidity, POI, BUY CALL/PUT @ live level, Exit & SL)
+    Format the live SMC chart analysis (Liquidity, POI, Alignment, Pullback, BUY CALL/PUT @ live level, Exit & SL)
     in crisp Marathi for direct Telegram alerts.
     """
     act = str(hud_levels.get("action_label") or "WAIT")
@@ -1662,15 +1695,24 @@ def format_smc_telegram_message(
     buy_s = str(hud_levels.get("buy_sub") or "")
     exit_t = str(hud_levels.get("exit_text") or "—")
     exit_s = str(hud_levels.get("exit_sub") or "")
+    align_t = str(hud_levels.get("alignment_status") or "")
+    pb_lbl = str(hud_levels.get("pullback_label") or "")
+    trap_risk = bool(hud_levels.get("trap_risk"))
+
+    mtf_line = f"🧭 MTF: {align_t}\n" if align_t else ""
+    pb_status = "⚠️ Invalid Pullback Trap Risk" if trap_risk else pb_lbl
+    pb_line = f"🔄 Pullback: {pb_status}\n" if pb_status else ""
 
     header = (
         f"⚡ Navjyot Terminal • Navjyot Garad\n"
         f"📌 {instrument_name} ({timeframe}) | भाव: {prefix}{ltp:,.2f}\n"
+        f"{mtf_line}"
+        f"{pb_line}"
         f"💧 Liquidity: {liq_t}" + (f" ({liq_s})" if liq_s else "") + "\n"
         f"📦 POI झोन: {poi_t}"
     )
 
-    if act in {"BUY CALL", "BUY PUT"}:
+    if act in {"BUY CALL", "BUY PUT"} and not trap_risk:
         big_sym = "🟢🟢🟢" if act == "BUY CALL" else "🔴🔴🔴"
         return (
             f"{big_sym}  {act} @ {buy_t}  {big_sym}\n\n"
@@ -1680,8 +1722,13 @@ def format_smc_telegram_message(
             f"ℹ️ 1:2 ला 50% बुक करा व SL Break-Even वर आणा."
         )
 
+    banner = (
+        "⚠️  सावधान: Invalid Pullback Trap Risk (WAIT / Caution)  ⚠️"
+        if trap_risk
+        else "⏳  प्रतीक्षा करा (WAIT)  ⏳"
+    )
     return (
-        f"⏳  प्रतीक्षा करा (WAIT)  ⏳\n\n"
+        f"{banner}\n\n"
         f"{header}\n\n"
         f"🔎 {buy_s}\n"
         f"🏁 संभाव्य Exit: {exit_t} ({exit_s})"
