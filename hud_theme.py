@@ -321,6 +321,13 @@ def render_live_chart_hud_strip(
         act_prefix = "🔴 "
         buy_style = "color:#FB7185; font-weight:700; font-size:0.96rem;"
         buy_sub_clr = "#FECDD3"
+    elif tone == "caution":
+        act_clr = "#FBBF24"
+        act_bg = "rgba(245, 158, 11, 0.18)"
+        act_bd = "rgba(245, 158, 11, 0.65)"
+        act_prefix = "⚠️ "
+        buy_style = "color:#FDE68A; font-weight:700; font-size:0.86rem;"
+        buy_sub_clr = "#FCD34D"
     else:
         act_clr = "#94A3B8"
         act_bg = "rgba(148, 163, 184, 0.12)"
@@ -328,6 +335,24 @@ def render_live_chart_hud_strip(
         act_prefix = "⏳ "
         buy_style = "color:#64748B; font-weight:500; font-size:0.80rem;"
         buy_sub_clr = "#64748B"
+
+    align_ok = bool(hud_levels.get("alignment_ok"))
+    align_txt = html.escape(str(hud_levels.get("alignment_status") or ("15m + 5m Aligned" if align_ok else "15m vs 5m Mixed — WAIT")))
+    align_clr = "#4ADE80" if align_ok else "#FBBF24"
+    align_bg = "rgba(34, 197, 94, 0.14)" if align_ok else "rgba(245, 158, 11, 0.16)"
+    align_bd = "rgba(34, 197, 94, 0.45)" if align_ok else "rgba(245, 158, 11, 0.50)"
+    align_badge = (
+        f'<span style="font-family:\'JetBrains Mono\',monospace; font-size:0.69rem; font-weight:700; '
+        f'padding:2px 8px; border-radius:999px; color:{align_clr}; background:{align_bg}; '
+        f'border:1px solid {align_bd}; white-space:nowrap;">{align_txt}</span>'
+    )
+    trap_badge = (
+        '<span style="font-family:\'JetBrains Mono\',monospace; font-size:0.68rem; font-weight:700; '
+        'padding:2px 8px; border-radius:999px; color:#FCA5A5; background:rgba(239,68,68,0.16); '
+        'border:1px solid rgba(239,68,68,0.52); white-space:nowrap;">⚠️ Invalid Pullback Trap Risk</span>'
+        if hud_levels.get("trap_risk")
+        else ""
+    )
 
     inst = html.escape(str(instrument_name))
     tf_esc = html.escape(str(tf).upper())
@@ -403,7 +428,11 @@ def render_live_chart_hud_strip(
 <div class="hud-strip-wrap">
   <div class="hud-strip-head">
     <span>◉ TARGET: <strong style="color:#F8FAFC;">{inst}</strong> [{tf_esc}] &nbsp;|&nbsp; LTP: <strong style="color:#00F0FF;">{ltp_esc}</strong></span>
-    <span class="hud-strip-feed">FEED: {src_esc} &nbsp;•&nbsp; LIVE SMC TELEMETRY (NO ORDER)</span>
+    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+      {align_badge}
+      {trap_badge}
+      <span class="hud-strip-feed">FEED: {src_esc} &nbsp;•&nbsp; LIVE SMC TELEMETRY</span>
+    </div>
   </div>
   <div class="hud-strip-grid">
     <div class="hud-cell">

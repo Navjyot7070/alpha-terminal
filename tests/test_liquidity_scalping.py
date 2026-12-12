@@ -19,6 +19,7 @@ from angel_client import resolve_angel_interval  # noqa: E402
 from charts import build_candlestick_echarts  # noqa: E402
 from liquidity_scalping import (  # noqa: E402
     analyze_liquidity_scalping,
+    analyze_pullback_validity,
     analyze_timeframe_structure,
     format_smc_telegram_message,
     summarize_live_chart_levels,
@@ -251,6 +252,9 @@ class TestLiquidityScalping(unittest.TestCase):
                 at.run()
                 self.assertFalse(at.exception, msg=f"AppTest raised exception: {at.exception}")
                 self.assertTrue(any("Liquidity Scalping" in m.value for m in at.markdown))
+                self.assertTrue(any("15m View" in m.value for m in at.markdown))
+                self.assertTrue(any("5m View" in m.value for m in at.markdown))
+                self.assertTrue(any("15m + 5m Aligned" in str(getattr(el, "body", "") or getattr(el, "value", "")) for el in list(at.get("html")) + list(at.markdown)))
         finally:
             os.chdir(orig_cwd)
 
@@ -327,6 +331,9 @@ class TestLiquidityScalping(unittest.TestCase):
                 at.run()
                 self.assertFalse(at.exception, msg=f"AppTest raised exception: {at.exception}")
                 self.assertTrue(any("Liquidity Scalping" in m.value for m in at.markdown))
+                self.assertTrue(any("15m View" in m.value for m in at.markdown))
+                self.assertTrue(any("5m View" in m.value for m in at.markdown))
+                self.assertTrue(any("15m + 5m Aligned" in str(getattr(el, "body", "") or getattr(el, "value", "")) for el in list(at.get("html")) + list(at.markdown)))
                 self.assertTrue(any("15m" in c.value for c in at.markdown))
         finally:
             os.chdir(orig_cwd)
@@ -465,6 +472,110 @@ class TestLiquidityScalping(unittest.TestCase):
                 )
                 self.assertFalse(res2[0]["sent"])
                 self.assertEqual(len(sent_msgs), 1)
+
+    def test_valid_vs_invalid_pullback_eqh_eql_and_fake_choch_trap(self):
+        # 1) Uptrend: Inside bar & Pin bar do NOT validate pullback unless highest-high candle's low breaks
+        up_invalid_bars = [
+            (100.0, 102.0, 99.5, 101.5),
+            (101.5, 105.0, 101.0, 104.5),
+            (104.5, 110.0, 104.0, 109.5),  # Highest-high candle: Low = 104.0
+            (109.5, 109.8, 106.0, 107.0),  # Inside bar (Low 106.0 >= 104.0)
+            (107.0, 109.0, 106.2, 107.2),  # Pin bar staying above 104.0
+            (107.2, 108.0, 104.8, 105.0),  # Internal break below 106.0 without breaking 104.0!
+        ]
+        pb_inv = analyze_pullback_validity(_build_ohlc(up_invalid_bars), bias="BULLISH")
+        self.assertEqual(pb_inv["validity"], "INVALID")
+        self.assertEqual(pb_inv["label"], "Invalid Pullback")
+        self.assertTrue(pb_inv["trap_risk"])
+        self.assertEqual(pb_inv["trap_label"], "Invalid Pullback Trap Risk")
+
+        # Breaking 104.0 validates the uptrend pullback
+        up_valid_bars = up_invalid_bars + [(105.0, 105.5, 103.5, 104.2)]
+        pb_val = analyze_pullback_validity(_build_ohlc(up_valid_bars), bias="BULLISH")
+        self.assertEqual(pb_val["validity"], "VALID")
+        self.assertEqual(pb_val["label"], "Valid Pullback")
+
+        # 2) Uptrend EQH: check the LAST candle's low (107.0), not the first candle's low (104.0)
+        eqh_bars = [
+            (100.0, 104.0, 99.5, 103.5),
+            (103.5, 110.0, 104.0, 109.5),  # First peak High 110.0, Low 104.0
+            (109.5, 109.8, 106.5, 108.0),
+            (108.0, 110.0, 107.0, 109.2),  # Last EQH candle High 110.0, Low 107.0
+            (109.2, 109.5, 106.4, 107.5),  # Breaks 107.0 (even though > 104.0!) -> Valid Pullback
+        ]
+        pb_eqh = analyze_pullback_validity(_build_ohlc(eqh_bars), bias="BULLISH")
+        self.assertTrue(pb_eqh["is_eq_level"])
+        self.assertEqual(pb_eqh["break_level"], 107.0)
+        self.assertEqual(pb_eqh["validity"], "VALID")
+
+        # 3) Downtrend + EQL: check LAST candle's high (193.0); breaking above it makes Valid Pullback
+        eql_invalid_bars = [
+            (200.0, 200.5, 196.0, 196.5),
+            (196.5, 196.8, 190.0, 191.0),  # First trough Low 190.0, High 196.8
+            (191.0, 194.0, 190.5, 193.0),
+            (193.0, 193.2, 190.0, 190.8),  # Last EQL candle Low 190.0, High 193.2
+            (190.8, 192.5, 190.4, 192.0),  # Inside bar staying <= 193.2 -> Invalid
+        ]
+        pb_eql_inv = analyze_pullback_validity(_build_ohlc(eql_invalid_bars), bias="BEARISH")
+        self.assertTrue(pb_eql_inv["is_eq_level"])
+        self.assertEqual(pb_eql_inv["break_level"], 193.2)
+        self.assertEqual(pb_eql_inv["validity"], "INVALID")
+
+        eql_valid_bars = eql_invalid_bars + [(192.0, 193.8, 191.8, 193.5)]
+        pb_eql_val = analyze_pullback_validity(_build_ohlc(eql_valid_bars), bias="BEARISH")
+        self.assertEqual(pb_eql_val["validity"], "VALID")
+
+        # 4) Trap Risk downgrades HUD Action & Buy to WAIT / Caution
+        df_15m = _build_ohlc(_bullish_trend_bars(30), freq="15min")
+        # Construct bullish 5m trend that ends with an Invalid Pullback + CHoCH trap
+        trap_bars = _bullish_trend_bars(24) + [
+            (121.0, 130.0, 120.0, 129.0),  # Peak High 130, Low 120
+            (129.0, 129.5, 123.0, 124.0),  # Inside bar (Low 123 >= 120)
+            (124.0, 127.0, 123.5, 126.0),  # Pin/bounce
+            (126.0, 126.5, 121.5, 122.0),  # Breaks 123.0 without breaking 120.0!
+        ]
+        df_5m_trap = _build_ohlc(trap_bars, freq="5min")
+        res_trap = analyze_liquidity_scalping(df_5m_trap, df_5m_trap, df_15m)
+        self.assertTrue(res_trap["pullback"]["trap_risk"])
+        self.assertEqual(res_trap["status"], "TRAP_RISK_WAIT")
+        self.assertIsNone(res_trap["setup"])
+        hud_trap = summarize_live_chart_levels(res_trap, ltp=122.0)
+        self.assertEqual(hud_trap["action_label"], "WAIT / Caution")
+        self.assertEqual(hud_trap["action_tone"], "caution")
+        self.assertIn("Invalid Pullback Trap Risk", hud_trap["buy_text"])
+
+    def test_mtf_15m_5m_views_alignment_and_tooltip_disabled(self):
+        # Aligned -> "15m + 5m Aligned"
+        df_15m = _build_ohlc(_bullish_trend_bars(30), freq="15min")
+        df_5m = _build_ohlc(_bullish_smc_setup_bars(with_sweep=True), freq="5min")
+        res_ok = analyze_liquidity_scalping(df_5m, df_5m, df_15m, timeframe="5m")
+        self.assertEqual(res_ok["mtf"]["alignment_status"], "15m + 5m Aligned")
+        self.assertIn("view_15m", res_ok)
+        self.assertIn("view_5m", res_ok)
+        self.assertTrue(res_ok["view_15m"]["has_data"])
+        self.assertTrue(res_ok["view_5m"]["has_data"])
+        self.assertIsNotNone(res_ok["view_5m"]["sweep"])
+        hud_ok = summarize_live_chart_levels(res_ok, ltp=float(df_5m["Close"].iloc[-1]))
+        self.assertEqual(hud_ok["alignment_status"], "15m + 5m Aligned")
+        self.assertTrue(hud_ok["alignment_ok"])
+
+        # Mixed -> "15m vs 5m Mixed — WAIT"
+        df_5m_bear = _build_ohlc(_bearish_trend_bars(30), freq="5min")
+        res_mix = analyze_liquidity_scalping(df_5m_bear, df_5m_bear, df_15m, timeframe="5m")
+        self.assertEqual(res_mix["mtf"]["alignment_status"], "15m vs 5m Mixed — WAIT")
+        hud_mix = summarize_live_chart_levels(res_mix, ltp=float(df_5m_bear["Close"].iloc[-1]))
+        self.assertEqual(hud_mix["alignment_status"], "15m vs 5m Mixed — WAIT")
+        self.assertFalse(hud_mix["alignment_ok"])
+
+        # Chart spec disables floating hover tooltip while keeping axis crosshair + hover_bars
+        spec, live_ohlc = build_candlestick_echarts(df_5m, "No Tooltip Chart", smc_analysis=res_ok)
+        self.assertFalse(spec["tooltip"]["showContent"])
+        self.assertIn("display:none", spec["tooltip"]["extraCssText"])
+        self.assertEqual(spec["tooltip"]["axisPointer"]["type"], "cross")
+        self.assertFalse(spec["series"][0]["markPoint"]["tooltip"]["show"])
+        self.assertEqual(len(live_ohlc["hover_bars"]), len(df_5m))
+        for hb in live_ohlc["hover_bars"]:
+            self.assertTrue({"t", "o", "h", "l", "c", "e9", "e20", "vw"} <= set(hb.keys()))
 
 
 if __name__ == "__main__":

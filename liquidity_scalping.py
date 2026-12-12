@@ -156,6 +156,7 @@ def analyze_timeframe_structure(
     sl_ptr = 0
     active_sh: dict | None = None
     active_sl: dict | None = None
+    last_bos_bias: str | None = None
 
     for i in range(len(df)):
         while sh_ptr < len(swing_highs) and swing_highs[sh_ptr]["idx"] < i - eff_right:
@@ -167,27 +168,35 @@ def analyze_timeframe_structure(
 
         c_i = float(closes[i])
         if active_sh is not None and c_i > active_sh["price"]:
+            is_choch = last_bos_bias == "BEARISH"
             bos_events.append({
                 "idx": i,
                 "time": idx_labels[i],
                 "price": round(c_i, 2),
                 "broken_level": active_sh["price"],
+                "broken_swing_idx": active_sh["idx"],
                 "origin_swing_idx": active_sl["idx"] if active_sl is not None else max(0, active_sh["idx"] - 3),
                 "bias": "BULLISH",
-                "label": "BOS ↑",
+                "is_choch": is_choch,
+                "label": "CHoCH ↑" if is_choch else "BOS ↑",
             })
+            last_bos_bias = "BULLISH"
             active_sh = None
 
         if active_sl is not None and c_i < active_sl["price"]:
+            is_choch = last_bos_bias == "BULLISH"
             bos_events.append({
                 "idx": i,
                 "time": idx_labels[i],
                 "price": round(c_i, 2),
                 "broken_level": active_sl["price"],
+                "broken_swing_idx": active_sl["idx"],
                 "origin_swing_idx": active_sh["idx"] if active_sh is not None else max(0, active_sl["idx"] - 3),
                 "bias": "BEARISH",
-                "label": "BOS ↓",
+                "is_choch": is_choch,
+                "label": "CHoCH ↓" if is_choch else "BOS ↓",
             })
+            last_bos_bias = "BEARISH"
             active_sl = None
 
     trend = "NEUTRAL"
@@ -778,6 +787,335 @@ def _compute_trade_management(
     }
 
 
+def _extract_poi_zones_for_df(
+    df: pd.DataFrame,
+    structure: dict,
+    bias: str,
+) -> tuple[list[dict], int, int, dict | None]:
+    """Extract active POI zones (OB + FVG + Origin fallback) and impulse leg metadata for a DataFrame."""
+    if df.empty or len(df) < 5 or bias not in {"BULLISH", "BEARISH"}:
+        return [], 0, max(0, len(df) - 1), None
+
+    atr = float(structure.get("atr") or 1.0)
+    eq_for_poi = structure.get("eql", []) if bias == "BULLISH" else structure.get("eqh", [])
+    poi_zones: list[dict] = []
+    leg_start, leg_end, active_bos = _find_impulse_leg(df, structure, bias)
+
+    for cand_start, cand_end, cand_bos in _find_impulse_legs(df, structure, bias):
+        obs, fvgs = detect_order_blocks_and_fvg(df, cand_start, cand_end, bias, atr)
+        cand_pois = build_poi_zones(obs, fvgs, eq_for_poi, atr, bias)
+        if cand_pois:
+            poi_zones = cand_pois
+            leg_start, leg_end, active_bos = cand_start, cand_end, cand_bos
+            break
+
+    if not poi_zones and len(df) >= 5 and 0 <= leg_start < len(df):
+        closes_arr = df["Close"].to_numpy(dtype=float)
+        z_low = round(float(df["Low"].iloc[leg_start]), 2)
+        z_high = round(float(df["High"].iloc[leg_start]), 2)
+        invalidated = (
+            any(closes_arr[k] < z_low - atr * 0.25 for k in range(leg_start + 1, max(leg_start + 1, len(df) - 3)))
+            if bias == "BULLISH"
+            else any(closes_arr[k] > z_high + atr * 0.25 for k in range(leg_start + 1, max(leg_start + 1, len(df) - 3)))
+        )
+        if not invalidated and z_high > z_low:
+            poi_zones = [{
+                "zone_type": "OB",
+                "bias": bias,
+                "is_high_prob": False,
+                "has_liquidity": False,
+                "idx": leg_start,
+                "time": df.index[leg_start],
+                "low": z_low,
+                "high": z_high,
+                "label": f"{'Bullish' if bias == 'BULLISH' else 'Bearish'} Origin POI",
+            }]
+
+    if active_bos is None and structure.get("bos_events"):
+        active_bos = structure["bos_events"][-1]
+
+    return poi_zones, leg_start, leg_end, active_bos
+
+
+def _has_invalid_pullback_choch(
+    df: pd.DataFrame,
+    structure: dict,
+    atr: float,
+) -> tuple[bool, str]:
+    """
+    Detect if the latest structure break / CHoCH occurred on an Invalid Pullback swing
+    (a swing formed without breaking the opposite extreme of the main high/low candle).
+    """
+    bos_events = structure.get("bos_events") or []
+    if not bos_events or len(df) < 5:
+        return False, ""
+
+    last_bos = bos_events[-1]
+    n = len(df)
+    b_idx = int(last_bos.get("idx", -1))
+    if b_idx < max(0, n - 12):
+        return False, ""
+
+    # Only flag CHoCH (or counter-move) breaks formed on unvalidated internal pullbacks
+    if not last_bos.get("is_choch"):
+        return False, ""
+
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    sw_idx = int(last_bos.get("broken_swing_idx", -1))
+    origin_idx = int(last_bos.get("origin_swing_idx", 0))
+    if sw_idx <= 0 or sw_idx >= b_idx:
+        return False, ""
+
+    if last_bos["bias"] == "BEARISH":
+        # Bearish CHoCH broke a swing low (sw_idx). Check peak high candle before sw_idx.
+        win_start = max(0, min(origin_idx, sw_idx) - 5)
+        seg_highs = highs[win_start : sw_idx + 1]
+        if len(seg_highs) == 0:
+            return False, ""
+        max_h = float(np.max(seg_highs))
+        tight_tol = max(atr * 0.04, max_h * 0.0002)
+        eq_peaks = [win_start + j for j, h in enumerate(seg_highs) if h >= max_h - tight_tol]
+        peak_idx = max(eq_peaks)
+        if peak_idx >= sw_idx:
+            return False, ""
+        ref_low = float(lows[peak_idx])
+        broke_before_break = any(lows[k] < ref_low - 1e-9 for k in range(peak_idx + 1, b_idx))
+        if not broke_before_break:
+            return True, (
+                f"CHoCH ↓ ({last_bos['broken_level']:,.2f}) हा मुख्य High कँडलचा Low ({ref_low:,.2f}) "
+                "ब्रेक न होताच (Invalid Pullback वर) झाला आहे"
+            )
+    else:
+        # Bullish CHoCH broke a swing high (sw_idx). Check trough low candle before sw_idx.
+        win_start = max(0, min(origin_idx, sw_idx) - 5)
+        seg_lows = lows[win_start : sw_idx + 1]
+        if len(seg_lows) == 0:
+            return False, ""
+        min_l = float(np.min(seg_lows))
+        tight_tol = max(atr * 0.04, min_l * 0.0002)
+        eq_troughs = [win_start + j for j, l in enumerate(seg_lows) if l <= min_l + tight_tol]
+        trough_idx = max(eq_troughs)
+        if trough_idx >= sw_idx:
+            return False, ""
+        ref_high = float(highs[trough_idx])
+        broke_before_break = any(highs[k] > ref_high + 1e-9 for k in range(trough_idx + 1, b_idx))
+        if not broke_before_break:
+            return True, (
+                f"CHoCH ↑ ({last_bos['broken_level']:,.2f}) हा मुख्य Low कँडलचा High ({ref_high:,.2f}) "
+                "ब्रेक न होताच (Invalid Pullback वर) झाला आहे"
+            )
+
+    return False, ""
+
+
+def analyze_pullback_validity(
+    df_raw: pd.DataFrame,
+    structure: dict | None = None,
+    bias: str | None = None,
+) -> dict:
+    """
+    Evaluate Valid vs Invalid Pullback + Fake CHoCH Trap Risk:
+    - Uptrend: Valid Pullback ONLY when a subsequent candle breaks the Low of the highest-high candle
+      (or the LAST candle in case of EQH). Inside bars, pin bars, or pullback candles alone do not validate it.
+    - Downtrend: Valid Pullback ONLY when a subsequent candle breaks the High of the lowest-low candle
+      (or the LAST candle in case of EQL).
+    - If a structure break / CHoCH or internal break occurs without breaking that main candle's low/high,
+      mark Invalid Pullback + trap_risk = True ("Invalid Pullback Trap Risk").
+    """
+    df = normalize_ohlcv(df_raw, to_ist=True)
+    if df.empty or len(df) < 4:
+        return {
+            "trend": "NEUTRAL",
+            "validity": "NONE",
+            "label": "डेटा अपुरा",
+            "trap_risk": False,
+            "trap_label": "",
+            "trap_reason": "",
+            "ref_idx": None,
+            "ref_time": None,
+            "ref_high": None,
+            "ref_low": None,
+            "break_level": None,
+            "is_eq_level": False,
+            "detail": "Pullback तपासण्यासाठी पुरेशा कँडल्स नाहीत",
+        }
+
+    if structure is None:
+        structure = analyze_timeframe_structure(df, swing_left=2, swing_right=2)
+
+    bos_events = structure.get("bos_events") or []
+    if bias in {"BULLISH", "BEARISH"}:
+        eff_bias = bias
+    elif structure.get("trend") in {"BULLISH", "BEARISH"}:
+        eff_bias = str(structure["trend"])
+    elif bos_events:
+        eff_bias = str(bos_events[-1]["bias"])
+    else:
+        eff_bias = "BULLISH" if float(df["Close"].iloc[-1]) >= float(df["Close"].iloc[0]) else "BEARISH"
+
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    idx_labels = list(df.index)
+    n = len(df)
+    atr = float(structure.get("atr") or max(float(closes[-1]) * 0.002, 1.0))
+
+    choch_trap, choch_trap_reason = _has_invalid_pullback_choch(df, structure, atr)
+
+    if eff_bias == "BULLISH":
+        bull_bos = [b for b in bos_events if b["bias"] == "BULLISH"]
+        sls = structure.get("swing_lows") or []
+        if bull_bos:
+            origin = int(bull_bos[-1].get("origin_swing_idx", 0))
+        elif sls:
+            origin = sls[-1]["idx"] if sls[-1]["idx"] < n - 2 else (sls[-2]["idx"] if len(sls) >= 2 else 0)
+        else:
+            origin = 0
+        search_start = max(0, min(origin, n - 1), n - 35)
+
+        max_h = float(np.max(highs[search_start:n]))
+        tight_tol = max(atr * 0.04, max_h * 0.0002)
+        eq_cands = [i for i in range(search_start, n) if highs[i] >= max_h - tight_tol]
+        for eq in structure.get("eqh", []):
+            eq_idx = int(eq.get("last_idx", -1))
+            if search_start <= eq_idx < n and abs(float(eq["price"]) - max_h) <= max(atr * 0.25, max_h * 0.0008):
+                eq_cands.append(eq_idx)
+
+        ref_idx = max(eq_cands)
+        is_eq = len(set(eq_cands)) >= 2
+        ref_low = round(float(lows[ref_idx]), 2)
+        ref_high = round(float(highs[ref_idx]), 2)
+        eq_note = " (EQH शेवटची कँडल)" if is_eq else ""
+
+        if ref_idx >= n - 1:
+            validity = "NONE"
+            label = "Pullback नाही (Peak)"
+            trap_risk = choch_trap
+            trap_reason = choch_trap_reason
+            detail = f"सध्याच्या High कँडलचा ({ref_high:,.2f}) Low {ref_low:,.2f}{eq_note} अद्याप टेस्ट झालेला नाही"
+        elif any(lows[k] < ref_low - 1e-9 for k in range(ref_idx + 1, n)):
+            validity = "VALID"
+            label = "Valid Pullback"
+            trap_risk = choch_trap
+            trap_reason = choch_trap_reason
+            detail = f"High कँडलचा ({ref_high:,.2f}) Low {ref_low:,.2f}{eq_note} वैधरित्या ब्रेक झाला आहे"
+        else:
+            validity = "INVALID"
+            label = "Invalid Pullback"
+            internal_break = any(
+                lows[k] < lows[j] - 1e-9
+                for k in range(ref_idx + 2, n)
+                for j in range(ref_idx + 1, k)
+            )
+            post_bos = any(int(b.get("idx", -1)) > ref_idx for b in bos_events)
+            post_sw_break = any(
+                sw["idx"] > ref_idx and float(sw["price"]) >= ref_low - 1e-9 and any(closes[k] < float(sw["price"]) for k in range(sw["idx"] + 1, n))
+                for sw in (structure.get("swing_lows") or [])
+            )
+            trap_risk = bool(choch_trap or internal_break or post_bos or post_sw_break)
+            trap_reason = choch_trap_reason or (
+                f"मुख्य High कँडलचा Low ({ref_low:,.2f}{eq_note}) ब्रेक न होताच खालचा Structure Break / CHoCH दिसत आहे"
+                if trap_risk
+                else ""
+            )
+            detail = (
+                f"Inside/Pin/Pullback कँडल्सनी मुख्य High कँडलचा Low {ref_low:,.2f}{eq_note} ब्रेक केलेला नाही"
+            )
+
+        return {
+            "trend": "UP",
+            "validity": validity,
+            "label": label,
+            "trap_risk": trap_risk,
+            "trap_label": "Invalid Pullback Trap Risk" if trap_risk else "",
+            "trap_reason": trap_reason,
+            "ref_idx": ref_idx,
+            "ref_time": idx_labels[ref_idx],
+            "ref_high": ref_high,
+            "ref_low": ref_low,
+            "break_level": ref_low,
+            "is_eq_level": is_eq,
+            "detail": detail,
+        }
+
+    # BEARISH (Downtrend pullback)
+    bear_bos = [b for b in bos_events if b["bias"] == "BEARISH"]
+    shs = structure.get("swing_highs") or []
+    if bear_bos:
+        origin = int(bear_bos[-1].get("origin_swing_idx", 0))
+    elif shs:
+        origin = shs[-1]["idx"] if shs[-1]["idx"] < n - 2 else (shs[-2]["idx"] if len(shs) >= 2 else 0)
+    else:
+        origin = 0
+    search_start = max(0, min(origin, n - 1), n - 35)
+
+    min_l = float(np.min(lows[search_start:n]))
+    tight_tol = max(atr * 0.04, min_l * 0.0002)
+    eq_cands = [i for i in range(search_start, n) if lows[i] <= min_l + tight_tol]
+    for eq in structure.get("eql", []):
+        eq_idx = int(eq.get("last_idx", -1))
+        if search_start <= eq_idx < n and abs(float(eq["price"]) - min_l) <= max(atr * 0.25, min_l * 0.0008):
+            eq_cands.append(eq_idx)
+
+    ref_idx = max(eq_cands)
+    is_eq = len(set(eq_cands)) >= 2
+    ref_high = round(float(highs[ref_idx]), 2)
+    ref_low = round(float(lows[ref_idx]), 2)
+    eq_note = " (EQL शेवटची कँडल)" if is_eq else ""
+
+    if ref_idx >= n - 1:
+        validity = "NONE"
+        label = "Pullback नाही (Bottom)"
+        trap_risk = choch_trap
+        trap_reason = choch_trap_reason
+        detail = f"सध्याच्या Low कँडलचा ({ref_low:,.2f}) High {ref_high:,.2f}{eq_note} अद्याप टेस्ट झालेला नाही"
+    elif any(highs[k] > ref_high + 1e-9 for k in range(ref_idx + 1, n)):
+        validity = "VALID"
+        label = "Valid Pullback"
+        trap_risk = choch_trap
+        trap_reason = choch_trap_reason
+        detail = f"Low कँडलचा ({ref_low:,.2f}) High {ref_high:,.2f}{eq_note} वैधरित्या ब्रेक झाला आहे"
+    else:
+        validity = "INVALID"
+        label = "Invalid Pullback"
+        internal_break = any(
+            highs[k] > highs[j] + 1e-9
+            for k in range(ref_idx + 2, n)
+            for j in range(ref_idx + 1, k)
+        )
+        post_bos = any(int(b.get("idx", -1)) > ref_idx for b in bos_events)
+        post_sw_break = any(
+            sw["idx"] > ref_idx and float(sw["price"]) <= ref_high + 1e-9 and any(closes[k] > float(sw["price"]) for k in range(sw["idx"] + 1, n))
+            for sw in (structure.get("swing_highs") or [])
+        )
+        trap_risk = bool(choch_trap or internal_break or post_bos or post_sw_break)
+        trap_reason = choch_trap_reason or (
+            f"मुख्य Low कँडलचा High ({ref_high:,.2f}{eq_note}) ब्रेक न होताच वरचा Structure Break / CHoCH दिसत आहे"
+            if trap_risk
+            else ""
+        )
+        detail = (
+            f"Inside/Pin/Pullback कँडल्सनी मुख्य Low कँडलचा High {ref_high:,.2f}{eq_note} ब्रेक केलेला नाही"
+        )
+
+    return {
+        "trend": "DOWN",
+        "validity": validity,
+        "label": label,
+        "trap_risk": trap_risk,
+        "trap_label": "Invalid Pullback Trap Risk" if trap_risk else "",
+        "trap_reason": trap_reason,
+        "ref_idx": ref_idx,
+        "ref_time": idx_labels[ref_idx],
+        "ref_high": ref_high,
+        "ref_low": ref_low,
+        "break_level": ref_high,
+        "is_eq_level": is_eq,
+        "detail": detail,
+    }
+
+
 def analyze_liquidity_scalping(
     df_chart_raw: pd.DataFrame,
     df_5m_raw: pd.DataFrame,
@@ -789,7 +1127,8 @@ def analyze_liquidity_scalping(
     """
     Run the complete 5-Step SMC Liquidity Scalping analysis for live chart overlays.
     Supports '1m', '5m', and '15m' (including '15min'/'FIFTEEN_MINUTE' aliases) and handles shorter datasets safely.
-    Returns status, MTF alignment, BOS/Swing structure, POI zones, Sweep, and Trade Management levels.
+    Returns status, MTF alignment, BOS/Swing structure, POI zones, Sweep, Trade Management levels,
+    Pullback validity / Fake CHoCH Trap Risk, and dedicated 15m/5m views.
     """
     tf_norm = _normalize_timeframe(timeframe)
     df_chart = normalize_ohlcv(df_chart_raw, to_ist=True)
@@ -797,16 +1136,21 @@ def analyze_liquidity_scalping(
         df_chart = df_chart.tail(max(60, int(max_bars))).copy()
 
     # Step 1: Multi-Timeframe Alignment (15m + 5m)
-    s15 = analyze_timeframe_structure(df_15m_raw, swing_left=2, swing_right=2)
-    s5 = analyze_timeframe_structure(df_5m_raw, swing_left=2, swing_right=2)
-
     df_5m_norm = normalize_ohlcv(df_5m_raw, to_ist=True)
     df_15m_norm = normalize_ohlcv(df_15m_raw, to_ist=True)
 
+    s15 = analyze_timeframe_structure(df_15m_norm, swing_left=2, swing_right=2)
+    s5 = analyze_timeframe_structure(df_5m_norm, swing_left=2, swing_right=2)
+
+    pb_15m = analyze_pullback_validity(df_15m_norm, s15)
+    pb_5m = analyze_pullback_validity(df_5m_norm, s5)
+
     t15 = s15["trend"]
     t5 = s5["trend"]
-    aligned = t15 in {"BULLISH", "BEARISH"} and t15 == t5
+    strict_aligned = t15 in {"BULLISH", "BEARISH"} and t5 in {"BULLISH", "BEARISH"} and t15 == t5
+    aligned = strict_aligned
     bias = t15 if aligned else "CONFLICT"
+    alignment_status = "15m + 5m Aligned" if strict_aligned else "15m vs 5m Mixed — WAIT"
 
     if aligned:
         mtf_reason = f"15m ({t15}) आणि 5m ({t5}) दोन्ही एकाच दिशेला Align आहेत"
@@ -829,9 +1173,62 @@ def analyze_liquidity_scalping(
         "reason_15m": s15["reason"],
         "reason_5m": s5["reason"],
         "aligned": aligned,
+        "strict_aligned": strict_aligned,
+        "alignment_status": alignment_status,
         "bias": bias,
         "reason": mtf_reason,
         "timeframe": tf_norm,
+    }
+
+    # Dedicated 15m context (main liquidity EQH/EQL, POI OB+FVG, pullback context)
+    bias_15m = t15 if t15 in {"BULLISH", "BEARISH"} else (s15["bos_events"][-1]["bias"] if s15.get("bos_events") else None)
+    poi_15m, _, _, _ = _extract_poi_zones_for_df(df_15m_norm, s15, bias_15m) if bias_15m else ([], 0, 0, None)
+    view_15m = {
+        "trend": t15,
+        "reason": s15["reason"],
+        "eqh": s15.get("eqh", []),
+        "eql": s15.get("eql", []),
+        "swing_highs": s15.get("swing_highs", []),
+        "swing_lows": s15.get("swing_lows", []),
+        "poi_zones": poi_15m,
+        "pullback": pb_15m,
+        "has_data": len(df_15m_norm) >= 5,
+    }
+
+    # Dedicated 5m context (sweep + confirmation candle + pullback trap check)
+    bias_5m = (
+        bias if bias in {"BULLISH", "BEARISH"}
+        else (t5 if t5 in {"BULLISH", "BEARISH"} else (s5["bos_events"][-1]["bias"] if s5.get("bos_events") else None))
+    )
+    poi_5m, _, leg_end_5m, _ = _extract_poi_zones_for_df(df_5m_norm, s5, bias_5m) if bias_5m else ([], 0, 0, None)
+    sweep_5m = None
+    if bias_5m in {"BULLISH", "BEARISH"} and len(df_5m_norm) >= 5:
+        sweep_5m = _detect_liquidity_sweep_and_confirmation(
+            df=df_5m_norm,
+            poi_zones=poi_5m or poi_15m,
+            structure=s5,
+            bias=bias_5m,
+            atr=float(s5.get("atr") or 1.0),
+            leg_end_idx=leg_end_5m,
+            df_1m_raw=df_1m_raw,
+            sweep_lookback=8,
+        )
+    trap_5m = bool(pb_5m.get("trap_risk")) or (bool(sweep_5m) and pb_5m.get("validity") == "INVALID")
+    if trap_5m and not pb_5m.get("trap_risk"):
+        pb_5m = {
+            **pb_5m,
+            "trap_risk": True,
+            "trap_label": "Invalid Pullback Trap Risk",
+            "trap_reason": "5m वर Sweep/Confirmation हे Invalid Pullback वर दिसत आहे — Fake CHoCH Trap धोका",
+        }
+    view_5m = {
+        "trend": t5,
+        "reason": s5["reason"],
+        "poi_zones": poi_5m,
+        "sweep": sweep_5m,
+        "pullback": pb_5m,
+        "trap_risk": trap_5m,
+        "has_data": len(df_5m_norm) >= 5,
     }
 
     if df_chart.empty:
@@ -845,6 +1242,9 @@ def analyze_liquidity_scalping(
             "sweep": None,
             "setup": None,
             "active_bos": None,
+            "pullback": pb_5m if tf_norm == "5m" else pb_15m,
+            "view_15m": view_15m,
+            "view_5m": view_5m,
             "steps": [],
         }
 
@@ -852,6 +1252,11 @@ def analyze_liquidity_scalping(
     atr = float(chart_struct["atr"] or 1.0)
     ltp = sf(df_chart["Close"].iloc[-1])
     latest_bos = chart_struct["bos_events"][-1] if chart_struct.get("bos_events") else None
+    chart_pb = (
+        pb_15m if tf_norm == "15m" and len(df_15m_norm) >= 5
+        else (pb_5m if tf_norm == "5m" and len(df_5m_norm) >= 5
+        else analyze_pullback_validity(df_chart, chart_struct, bias=bias if bias in {"BULLISH", "BEARISH"} else None))
+    )
 
     if not aligned:
         steps = [
@@ -871,44 +1276,14 @@ def analyze_liquidity_scalping(
             "sweep": None,
             "setup": None,
             "active_bos": latest_bos,
+            "pullback": chart_pb,
+            "view_15m": view_15m,
+            "view_5m": view_5m,
             "steps": steps,
         }
 
     # Step 2: POI Zones (Order Block + FVG) across primary & prior BOS impulse legs
-    eq_for_poi = chart_struct["eql"] if bias == "BULLISH" else chart_struct["eqh"]
-    poi_zones: list[dict] = []
-    leg_start, leg_end, active_bos = _find_impulse_leg(df_chart, chart_struct, bias)
-
-    for cand_start, cand_end, cand_bos in _find_impulse_legs(df_chart, chart_struct, bias):
-        obs, fvgs = detect_order_blocks_and_fvg(df_chart, cand_start, cand_end, bias, atr)
-        cand_pois = build_poi_zones(obs, fvgs, eq_for_poi, atr, bias)
-        if cand_pois:
-            poi_zones = cand_pois
-            leg_start, leg_end, active_bos = cand_start, cand_end, cand_bos
-            break
-
-    # Fallback: on shorter 15m charts with clear trend/BOS but no standard 2-bar OB/FVG, mark origin swing candle if unmitigated
-    if not poi_zones and len(df_chart) >= 5 and 0 <= leg_start < len(df_chart):
-        closes_arr = df_chart["Close"].to_numpy(dtype=float)
-        z_low = round(float(df_chart["Low"].iloc[leg_start]), 2)
-        z_high = round(float(df_chart["High"].iloc[leg_start]), 2)
-        invalidated = (
-            any(closes_arr[k] < z_low - atr * 0.25 for k in range(leg_start + 1, max(leg_start + 1, len(df_chart) - 3)))
-            if bias == "BULLISH"
-            else any(closes_arr[k] > z_high + atr * 0.25 for k in range(leg_start + 1, max(leg_start + 1, len(df_chart) - 3)))
-        )
-        if not invalidated and z_high > z_low:
-            poi_zones = [{
-                "zone_type": "OB",
-                "bias": bias,
-                "is_high_prob": False,
-                "has_liquidity": False,
-                "idx": leg_start,
-                "time": df_chart.index[leg_start],
-                "low": z_low,
-                "high": z_high,
-                "label": f"{'Bullish' if bias == 'BULLISH' else 'Bearish'} Origin POI",
-            }]
+    poi_zones, leg_start, leg_end, active_bos = _extract_poi_zones_for_df(df_chart, chart_struct, bias)
 
     if active_bos is None:
         active_bos = latest_bos
@@ -931,6 +1306,9 @@ def analyze_liquidity_scalping(
             "sweep": None,
             "setup": None,
             "active_bos": active_bos,
+            "pullback": chart_pb,
+            "view_15m": view_15m,
+            "view_5m": view_5m,
             "steps": steps,
         }
 
@@ -952,6 +1330,43 @@ def analyze_liquidity_scalping(
         sweep_lookback=10 if tf_norm == "15m" else 8,
     )
 
+    # Check Trap Risk: Structure break / CHoCH / Sweep on an Invalid Pullback
+    is_trap_risk = bool(chart_pb.get("trap_risk")) or (
+        sweep is not None and chart_pb.get("validity") == "INVALID"
+    )
+    if is_trap_risk:
+        trap_reason = chart_pb.get("trap_reason") or (
+            "Structure break / CHoCH हा Invalid Pullback वर दिसत आहे — Fake CHoCH Trap धोका"
+        )
+        chart_pb = {
+            **chart_pb,
+            "trap_risk": True,
+            "trap_label": "Invalid Pullback Trap Risk",
+            "trap_reason": trap_reason,
+        }
+        steps = [
+            {"step": "1. MTF Alignment", "state": "done", "detail": mtf_reason},
+            {"step": "2. POI (OB + FVG)", "state": "done", "detail": poi_summary},
+            {"step": "3. Pullback Trap Check", "state": "blocked", "detail": f"⚠️ Invalid Pullback Trap Risk — {trap_reason}"},
+            {"step": "4. Sweep + Confirm", "state": "blocked", "detail": "WAIT / Caution — मुख्य High/Low कँडल ब्रेक होईपर्यंत थांबा"},
+            {"step": "5. Target & Mgmt", "state": "waiting", "detail": "वैध Pullback नंतरच ट्रेड घ्या"},
+        ]
+        return {
+            "status": "TRAP_RISK_WAIT",
+            "status_label": "⚠️ Invalid Pullback Trap Risk — WAIT / Caution",
+            "status_color": "orange",
+            "mtf": mtf,
+            "structure": chart_struct,
+            "poi_zones": poi_zones,
+            "sweep": sweep,
+            "setup": None,
+            "active_bos": active_bos,
+            "pullback": chart_pb,
+            "view_15m": view_15m,
+            "view_5m": view_5m,
+            "steps": steps,
+        }
+
     if sweep is not None:
         # Step 5: Target & Trade Management
         setup = _compute_trade_management(sweep, chart_struct, bias, atr)
@@ -960,7 +1375,7 @@ def analyze_liquidity_scalping(
         steps = [
             {"step": "1. MTF Alignment", "state": "done", "detail": mtf_reason},
             {"step": "2. POI (OB + FVG)", "state": "done", "detail": f"{sweep['poi']['label']} [{sweep['poi']['low']:,.2f}–{sweep['poi']['high']:,.2f}]"},
-            {"step": "3. Wait / Alert", "state": "done", "detail": "किंमत POI झोनमध्ये आली"},
+            {"step": "3. Wait / Alert", "state": "done", "detail": f"किंमत POI झोनमध्ये आली ({chart_pb.get('label', 'Valid Pullback')})"},
             {"step": "4. Sweep + Confirm", "state": "done", "detail": f"{sweep['reason']}{choch_txt} | SL: {setup['sl']:,.2f}"},
             {"step": "5. Target & Mgmt", "state": "done", "detail": f"Target: {setup['target']:,.2f} ({setup['target_label']}) | {setup['management_rule']}"},
         ]
@@ -974,6 +1389,9 @@ def analyze_liquidity_scalping(
             "sweep": sweep,
             "setup": setup,
             "active_bos": active_bos,
+            "pullback": chart_pb,
+            "view_15m": view_15m,
+            "view_5m": view_5m,
             "steps": steps,
         }
 
@@ -1024,6 +1442,9 @@ def analyze_liquidity_scalping(
         "sweep": None,
         "setup": None,
         "active_bos": active_bos,
+        "pullback": chart_pb,
+        "view_15m": view_15m,
+        "view_5m": view_5m,
         "steps": steps,
     }
 
@@ -1063,6 +1484,10 @@ def summarize_live_chart_levels(
             "buy_sub": "SMC टॉगल चालू करा",
             "exit_text": "—",
             "exit_sub": "Target / SL उपलब्ध नाही",
+            "alignment_status": "15m vs 5m Mixed — WAIT",
+            "alignment_ok": False,
+            "trap_risk": False,
+            "pullback_label": "",
         }
 
     struct = smc_analysis.get("structure") or {}
@@ -1070,7 +1495,18 @@ def summarize_live_chart_levels(
     sweep = smc_analysis.get("sweep")
     setup = smc_analysis.get("setup")
     mtf = smc_analysis.get("mtf") or {}
+    pullback = smc_analysis.get("pullback") or {}
     atr = float(struct.get("atr") or max(ltp * 0.002, 1.0))
+
+    strict_aligned = bool(mtf.get("strict_aligned")) if "strict_aligned" in mtf else (
+        mtf.get("trend_15m") in {"BULLISH", "BEARISH"}
+        and mtf.get("trend_15m") == mtf.get("trend_5m")
+    )
+    alignment_status = str(
+        mtf.get("alignment_status")
+        or ("15m + 5m Aligned" if strict_aligned else "15m vs 5m Mixed — WAIT")
+    )
+    has_trap_risk = bool(pullback.get("trap_risk")) or smc_analysis.get("status") == "TRAP_RISK_WAIT"
 
     eqh_prices = [float(x["price"]) for x in (struct.get("eqh") or [])]
     eql_prices = [float(x["price"]) for x in (struct.get("eql") or [])]
@@ -1130,7 +1566,21 @@ def summarize_live_chart_levels(
         )
 
     # 3 & 4. Action & Buy + Exit / Target (with small SL ref)
-    if setup:
+    if has_trap_risk:
+        action_label = "WAIT / Caution"
+        action_tone = "caution"
+        buy_text = "Invalid Pullback Trap Risk"
+        buy_sub = str(
+            pullback.get("trap_reason")
+            or "Structure Break/CHoCH हा Invalid Pullback वर आहे — एंट्री टाळा"
+        )[:68]
+        if bsl_val is not None and ssl_val is not None:
+            exit_text = f"{prefix}{bsl_val:,.2f} / {prefix}{ssl_val:,.2f}"
+            exit_sub = "वरील BSL / खालील SSL (Caution)"
+        else:
+            exit_text = "—"
+            exit_sub = "वैध Pullback प्रलंबित"
+    elif setup:
         is_buy = setup["side"] == "BUY"
         action_label = "BUY CALL" if is_buy else "BUY PUT"
         action_tone = "bull" if is_buy else "bear"
@@ -1186,6 +1636,10 @@ def summarize_live_chart_levels(
         "buy_sub": buy_sub,
         "exit_text": exit_text,
         "exit_sub": exit_sub,
+        "alignment_status": alignment_status,
+        "alignment_ok": strict_aligned,
+        "trap_risk": has_trap_risk,
+        "pullback_label": str(pullback.get("label") or ""),
     }
 
 

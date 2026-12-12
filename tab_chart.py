@@ -42,15 +42,20 @@ _NAVJYOT_OHLC_LEGEND = st_v2.component(
     ),
     css="""
     .nj-ohlc-bar {
-        display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-        padding: 4px 10px; margin: 2px 0 4px 0; border-radius: 7px;
-        background: rgba(6, 13, 28, 0.90);
+        display: flex; flex-wrap: nowrap; align-items: center; justify-content: flex-start; gap: 7px;
+        width: 100%; max-width: 100%; box-sizing: border-box;
+        white-space: nowrap; overflow-x: auto; overflow-y: hidden;
+        scrollbar-width: none; -ms-overflow-style: none;
+        padding: 3px 9px; margin: 0 0 2px 0; border-radius: 6px;
+        background: rgba(6, 13, 28, 0.92);
         border: 1px solid rgba(56, 189, 248, 0.24);
         font-family: 'JetBrains Mono', 'Consolas', monospace;
-        font-size: 11.5px; line-height: 1.35; color: #CBD5E1;
+        font-size: 11px; line-height: 1.25; color: #CBD5E1;
     }
+    .nj-ohlc-bar::-webkit-scrollbar { display: none; }
+    .nj-ohlc-bar span { flex-shrink: 0; }
     .nj-title { font-weight: 700; color: #F8FAFC; margin-right: 2px; }
-    .nj-time { color: #7DD3FC; font-size: 11px; margin-right: 4px; }
+    .nj-time { color: #7DD3FC; font-size: 10.5px; margin-right: 3px; }
     .nj-kv b { font-weight: 700; }
     .nj-sep { color: #334155; }
     .nj-ema9 b { color: #38BDF8; }
@@ -90,7 +95,7 @@ _NAVJYOT_OHLC_LEGEND = st_v2.component(
         const findChart = (el) => {
             const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
             let cur = fk ? el[fk] : null;
-            for (let step = 0; cur && step < 10; step++, cur = cur.return) {
+            for (let step = 0; cur && step < 40; step++, cur = cur.return) {
                 let ms = cur.memoizedState;
                 while (ms) {
                     const v = ms.memoizedState;
@@ -103,28 +108,44 @@ _NAVJYOT_OHLC_LEGEND = st_v2.component(
             return null;
         };
 
+        const locateChartEl = () => {
+            let blk = parentElement.closest('[data-testid="stVerticalBlock"]');
+            for (let up = 0; blk && up < 4; up++) {
+                const hit = blk.querySelector('[data-testid="stEChartsChart"]');
+                if (hit) return hit;
+                blk = blk.parentElement ? blk.parentElement.closest('[data-testid="stVerticalBlock"]') : null;
+            }
+            return null;
+        };
+
         let tries = 0;
         const bind = () => {
-            const box = parentElement.closest('[data-testid="stVerticalBlock"]');
-            const ec = box ? box.querySelector('[data-testid="stEChartsChart"]') : null;
+            const ec = locateChartEl();
             if (ec) {
                 ec.__njBars = bars;
                 ec.__njRender = renderBar;
             }
             const inst = ec ? findChart(ec) : null;
             if (!inst) {
-                if (++tries < 30) setTimeout(bind, 120);
+                if (++tries < 40) setTimeout(bind, 120);
                 return;
             }
-            if (ec.__njBound) return;
-            ec.__njBound = true;
+            if (ec.__njInst === inst) return;
+            ec.__njInst = inst;
             inst.on('updateAxisPointer', (ev) => {
                 const info = ev && ev.axesInfo && ev.axesInfo[0];
                 const curBars = ec.__njBars || [];
                 const fn = ec.__njRender;
-                if (fn && info && typeof info.value === 'number' && curBars[info.value]) {
-                    fn(curBars[info.value]);
+                if (!fn || !curBars.length) return;
+                let bar = null;
+                if (info && typeof info.value === 'number' && curBars[info.value]) {
+                    bar = curBars[info.value];
+                } else if (info && typeof info.value === 'string') {
+                    bar = curBars.find((x) => x.t === info.value) || null;
+                } else if (ev && typeof ev.dataIndex === 'number' && curBars[ev.dataIndex]) {
+                    bar = curBars[ev.dataIndex];
                 }
+                if (bar) fn(bar);
             });
             inst.on('globalout', () => {
                 const curBars = ec.__njBars || [];
@@ -345,7 +366,8 @@ def render_chart_tab(
                         )
 
                     mtf = smc_analysis["mtf"]
-                    s_col1, s_col2, s_col3 = st.columns(3)
+                    pb_cur = smc_analysis.get("pullback") or {}
+                    s_col1, s_col2, s_col3, s_col4 = st.columns(4)
                     with s_col1:
                         st.badge(
                             f"15m ट्रेंड: {mtf['trend_15m']}",
@@ -358,9 +380,17 @@ def render_chart_tab(
                         )
                     with s_col3:
                         st.badge(
-                            smc_analysis["status_label"],
-                            color=smc_analysis["status_color"],
+                            mtf.get("alignment_status", "15m vs 5m Mixed — WAIT"),
+                            color="green" if mtf.get("strict_aligned") else "orange",
                         )
+                    with s_col4:
+                        if pb_cur.get("trap_risk"):
+                            st.badge("⚠️ Invalid Pullback Trap Risk", color="red")
+                        else:
+                            st.badge(
+                                smc_analysis["status_label"],
+                                color=smc_analysis["status_color"],
+                            )
 
                     setup = smc_analysis.get("setup")
                     if setup:
@@ -371,12 +401,91 @@ def render_chart_tab(
                         sm4.metric("1:3 (50% Book + BE)", f"{pfx}{setup['rr_1_3']:,.2f}", border=True, height="stretch")
                         sm5.metric(setup["target_label"], f"{pfx}{setup['target']:,.2f}", border=True, height="stretch")
                         st.success(setup["management_rule"], title="Trade Management नियम")
+                    elif smc_analysis["status"] == "TRAP_RISK_WAIT":
+                        st.warning(
+                            pb_cur.get("trap_reason")
+                            or "Structure break / CHoCH हा Invalid Pullback वर दिसत आहे — Fake CHoCH Trap टाळण्यासाठी WAIT / Caution पाळा.",
+                            title="⚠️ Invalid Pullback Trap Risk — WAIT / Caution",
+                        )
                     elif smc_analysis["status"] == "NO_TRADE_CONFLICT":
                         st.error(mtf["reason"], title="NO TRADE / WAIT — MTF Alignment Conflict")
                     elif smc_analysis["status"] == "NEAR_POI_ALERT":
                         st.info(smc_analysis["status_label"], title="POI Alert — Sweep व Confirmation ची वाट पहा")
                     else:
                         st.warning(smc_analysis["status_label"], title="Waiting State")
+
+                    # Dedicated 15m Context View & 5m Execution View
+                    v15 = smc_analysis.get("view_15m") or {}
+                    v5 = smc_analysis.get("view_5m") or {}
+                    col_15m, col_5m = st.columns(2)
+                    with col_15m:
+                        with st.container(border=True):
+                            st.markdown("##### 🔭 15m View — मुख्य Liquidity, POI & Pullback Context")
+                            pb15 = v15.get("pullback") or {}
+                            pb15_lbl = pb15.get("label") or "प्रलंबित"
+                            pb15_clr = "green" if pb15.get("validity") == "VALID" else ("orange" if pb15.get("validity") == "INVALID" else "gray")
+                            b15_1, b15_2 = st.columns(2)
+                            b15_1.badge(f"15m: {v15.get('trend', 'NEUTRAL')}", color="green" if v15.get("trend") == "BULLISH" else ("red" if v15.get("trend") == "BEARISH" else "yellow"))
+                            b15_2.badge(pb15_lbl, color=pb15_clr)
+
+                            eqh15 = v15.get("eqh") or []
+                            eql15 = v15.get("eql") or []
+                            sh15 = v15.get("swing_highs") or []
+                            sl15 = v15.get("swing_lows") or []
+                            liq_parts = []
+                            if eqh15:
+                                liq_parts.append(f"EQH: `{pfx}{eqh15[-1]['price']:,.2f}`")
+                            elif sh15:
+                                liq_parts.append(f"BSL: `{pfx}{sh15[-1]['price']:,.2f}`")
+                            if eql15:
+                                liq_parts.append(f"EQL: `{pfx}{eql15[-1]['price']:,.2f}`")
+                            elif sl15:
+                                liq_parts.append(f"SSL: `{pfx}{sl15[-1]['price']:,.2f}`")
+                            st.markdown("**💧 मुख्य Liquidity:** " + (" | ".join(liq_parts) if liq_parts else "स्पष्ट EQH/EQL तयार होत आहे"))
+
+                            pois15 = v15.get("poi_zones") or []
+                            if pois15:
+                                poi_lines = [
+                                    f"`{pfx}{z['low']:,.2f}–{pfx}{z['high']:,.2f}` ({z.get('label', z.get('zone_type', 'POI'))})"
+                                    for z in pois15[:2]
+                                ]
+                                st.markdown("**📦 15m POI (OB+FVG):** " + " • ".join(poi_lines))
+                            else:
+                                st.markdown("**📦 15m POI (OB+FVG):** ताजा OB/FVG प्रतीक्षेत")
+
+                            st.caption(f"🔄 **Pullback Context:** {pb15.get('detail') or v15.get('reason', '')}")
+
+                    with col_5m:
+                        with st.container(border=True):
+                            st.markdown("##### ⚡ 5m View — Sweep, Confirmation & Pullback Trap Check")
+                            pb5 = v5.get("pullback") or {}
+                            pb5_lbl = pb5.get("label") or "प्रलंबित"
+                            pb5_clr = "green" if pb5.get("validity") == "VALID" else ("red" if pb5.get("trap_risk") else ("orange" if pb5.get("validity") == "INVALID" else "gray"))
+                            b5_1, b5_2, b5_3 = st.columns(3)
+                            b5_1.badge(f"5m: {v5.get('trend', 'NEUTRAL')}", color="green" if v5.get("trend") == "BULLISH" else ("red" if v5.get("trend") == "BEARISH" else "yellow"))
+                            b5_2.badge(pb5_lbl, color=pb5_clr)
+                            if v5.get("trap_risk") or pb5.get("trap_risk"):
+                                b5_3.badge("⚠️ Trap Risk", color="red")
+                            else:
+                                b5_3.badge("✅ Trap नाही", color="green")
+
+                            sw5 = v5.get("sweep")
+                            if sw5:
+                                choch_tag = " + 1m CHoCH" if sw5.get("choch_1m") else ""
+                                st.markdown(
+                                    f"**⚡ Sweep & Confirm:** `{pfx}{sw5['sweep_level']:,.2f}` (Wick `{pfx}{sw5['sweep_price']:,.2f}`) "
+                                    f"→ Confirm `{pfx}{sw5['confirm_price']:,.2f}`{choch_tag}"
+                                )
+                            else:
+                                st.markdown("**⚡ Sweep & Confirm:** Liquidity Sweep + Confirmation कँडल प्रलंबित")
+
+                            if v5.get("trap_risk") or pb5.get("trap_risk"):
+                                st.markdown(
+                                    f"**🚨 Pullback Trap Check:** ⚠️ **Invalid Pullback Trap Risk** — "
+                                    f"{pb5.get('trap_reason') or 'WAIT / Caution पाळा'}"
+                                )
+                            else:
+                                st.caption(f"🛡️ **Pullback Trap Check:** {pb5.get('detail') or v5.get('reason', '')}")
 
                     step_rows = [
                         {

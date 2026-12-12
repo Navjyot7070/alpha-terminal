@@ -415,8 +415,16 @@ def build_candlestick_echarts(
             "textStyle": {"color": "#CBD5E1", "fontSize": 10 if compact_mobile else 11},
         },
         "tooltip": {
+            "show": True,
             "trigger": "axis",
             "showContent": False,
+            "alwaysShowContent": False,
+            "confine": True,
+            "backgroundColor": "transparent",
+            "borderColor": "transparent",
+            "borderWidth": 0,
+            "padding": 0,
+            "extraCssText": "display:none !important; visibility:hidden !important; opacity:0 !important; pointer-events:none !important;",
             "axisPointer": {
                 "type": "cross",
                 "lineStyle": {"color": "#64748B", "width": 1, "type": "dashed"},
@@ -523,6 +531,7 @@ def build_candlestick_echarts(
                     "data": mark_lines,
                 },
                 "markPoint": {
+                    "tooltip": {"show": False},
                     "data": mark_points,
                 },
                 "markArea": {
