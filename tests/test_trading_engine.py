@@ -599,6 +599,108 @@ class TestAlfaTerminal(unittest.TestCase):
         self.assertEqual(res_bull["market_mood"], "BULLISH")
         self.assertEqual(res_bull["price_action"]["nifty"]["vwap_pos"], "ABOVE")
 
+    def test_news_negation_reduce_non_intraday_and_mixed_caution(self):
+        from news_engine import classify_headline_meta, get_market_news_teji_mandi
+        from trading_engine import MACRO_MAP, analyze_options_buyer_verdict, compute_macro_and_mood
+
+        # Negation, Reduce / downgrade, and no-rate-cut handling
+        self.assertLess(score_headline("Brokerage downgrades stock to Reduce, cuts target price"), 0)
+        self.assertLess(score_headline("Stock is not a buy at current valuations, avoid fresh longs"), 0)
+        self.assertLess(score_headline("Fed signals no rate cut anytime soon"), 0)
+
+        # Long-term target prices labeled non-intraday & do not inflate intraday score
+        lt_title = "Brokerage sees upside on Reliance with 12-month target price Rs 3400"
+        meta_lt = classify_headline_meta(lt_title)
+        self.assertTrue(meta_lt["is_long_term"])
+        self.assertIn("Non-Intraday", meta_lt["context_tag"])
+
+        lt_pool = [{"title": lt_title, "link": "", "source": "MC", "region": "INDIA", "delta": 1, "is_long_term": True}]
+        sc_rel, lbl_rel, _ = match_stock_news_fast("Reliance", "RELIANCE.NS", lt_pool)
+        self.assertEqual(sc_rel, 0)
+        self.assertIn("Non-Intraday", lbl_rel)
+
+        # Background news framing
+        nm = get_market_news_teji_mandi([
+            {"title": "Nifty surges to record high on strong rally", "link": "", "source": "MC", "region": "INDIA", "delta": 4, "is_long_term": False}
+        ])
+        self.assertTrue(nm["is_background_only"])
+        self.assertEqual(nm["news_tone"], "BULLISH_NEWS")
+
+        # Conflict between bullish news and bearish 15m/5m price action -> Mixed / Caution
+        macro_daily = {lbl: pd.DataFrame({"Close": [100.0, 100.0]}) for lbl in MACRO_MAP}
+        macro_daily["S&P 500"] = pd.DataFrame({"Close": [100.0, 100.5]})
+        macro_daily["INDIA VIX"] = pd.DataFrame({"Close": [14.0, 13.5]})
+        df_fall_5m = _make_intraday_df(days=2, bars_per_day=30, trend=-0.45)
+        df_fall_15m = df_fall_5m.resample("15min").agg(
+            {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+        ).dropna()
+        live_q_mild_neg = {
+            "^NSEI": {"ltp": float(df_fall_5m["Close"].iloc[-1]), "change": -0.25},
+            "^NSEBANK": {"ltp": float(df_fall_5m["Close"].iloc[-1]), "change": -0.20},
+        }
+        res_mix = compute_macro_and_mood(
+            macro_daily, nm,
+            live_quotes=live_q_mild_neg,
+            nifty_5m_raw=df_fall_5m,
+            bnifty_5m_raw=df_fall_5m,
+            nifty_15m_raw=df_fall_15m,
+            bnifty_15m_raw=df_fall_15m,
+            session_status={"is_live_market": True},
+        )
+        self.assertTrue(res_mix["is_conflict"])
+        self.assertEqual(res_mix["conflict_status"], "Mixed / Caution")
+        self.assertIn("Mixed / Caution", res_mix["market_text"])
+        self.assertEqual(res_mix["price_action"]["nifty"]["mtf_alignment"], "ALIGNED_BEAR")
+
+        # Option verdict: bullish news/US cannot override bearish or unconfirmed index trend
+        now = datetime(2026, 12, 3, 11, 30, tzinfo=IST)
+        exp_far = datetime(2026, 12, 8, 15, 30, tzinfo=IST)
+        session = get_market_session_status(now)
+        df_vol = _make_intraday_df(days=2, bars_per_day=30, trend=0.2)
+        idx_bear = {
+            "price": 25400.0, "change": -0.45, "signal": "BUY PUT / SELL (मंदी)",
+            "rsi": 39.0, "adx": 22.0, "pattern": "कोणताही नाही", "pattern_bias": "",
+        }
+        v_conflict = analyze_options_buyer_verdict(
+            "NIFTY 50", idx_bear, df_vol, nm, pcr_val=1.0, vix_val=13.5,
+            session_status=session, now_ist=now, expiry_dt=exp_far,
+        )
+        self.assertEqual(v_conflict["verdict"], "WAIT / NO OPTION TRADE")
+        self.assertIn("Mixed / Caution", v_conflict["blocked_reason"])
+
+    def test_sopa_signal_live_and_zero_volume_csv(self):
+        from sopa_signal import KHALI, THAMBA, VARI, add_signal, evaluate_sopa_signal, history
+
+        # 1. Zero-volume index CSV format uptrend -> VARI + valid history
+        times = pd.date_range("2026-12-10 09:15", periods=40, freq="5min")
+        close_up = np.linspace(25000.0, 25200.0, 40)
+        csv_df = pd.DataFrame({
+            "time": times.strftime("%Y-%m-%d %H:%M"),
+            "open": close_up - 4.0,
+            "high": close_up + 3.0,
+            "low": close_up - 5.0,
+            "close": close_up,
+            "volume": np.zeros(40),
+        })
+        out_up = add_signal(csv_df)
+        self.assertFalse(out_up["vwap"].isna().any())
+        self.assertEqual(out_up.iloc[-1]["signal"], VARI)
+        pct_up, n_up = history(out_up, VARI)
+        self.assertIsNotNone(pct_up)
+        self.assertGreater(pct_up, 80.0)
+        self.assertGreater(n_up, 10)
+
+        # 2. Downtrend DatetimeIndex OHLCV -> KHALI + warning when sample < 100
+        df_down = _make_intraday_df(days=2, bars_per_day=30, trend=-0.6)
+        res_down = evaluate_sopa_signal(df_down)
+        self.assertTrue(res_down["has_data"])
+        self.assertEqual(res_down["signal"], KHALI)
+        self.assertTrue(res_down["warning_text"])
+
+        # 3. THAMBA history returns None
+        pct_th, _ = history(out_up, THAMBA)
+        self.assertIsNone(pct_th)
+
 
 if __name__ == "__main__":
     unittest.main()

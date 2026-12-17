@@ -17,6 +17,7 @@ from angel_client import (
 )
 from data_fetcher import get_cached_angel_pcr
 from paper_trades import add_paper_trade
+from sopa_signal import render_sopa_signal_card
 from trading_engine import (
     IST,
     analyze_options_buyer_verdict,
@@ -169,7 +170,9 @@ def render_dashboard_tab(
     pa_sum = macro_summary.get("price_action_summary", "")
     ext_sum = macro_summary.get("external_summary", "")
     div_note = macro_summary.get("divergence_note", "")
-    mood_body = f"{macro_summary['market_text']} | धोका: {macro_summary['risk_level']} | Market Score: {market_score:+d}"
+    c_status = macro_summary.get("conflict_status", "")
+    status_tag = f" | स्थिती: **{c_status}**" if c_status else ""
+    mood_body = f"{macro_summary['market_text']}{status_tag} | धोका: {macro_summary['risk_level']} | Market Score: {market_score:+d}"
     if pa_sum:
         mood_body += f"\n\n📈 **प्रत्यक्ष भाव (Price Action):** {pa_sum}"
     if ext_sum:
@@ -225,6 +228,13 @@ def render_dashboard_tab(
     vc1, vc2 = st.columns(2)
     for col, idx_d, vrd in zip([vc1, vc2], [nifty_data, bnifty_data], [nifty_verdict, bnifty_verdict]):
         _render_index_verdict_card(col, idx_d, vrd)
+
+    st.subheader("⚡ सोपा सिग्नल (Sopa Signal — EMA9/21 + VWAP + ऐतिहासिक अचूकता)", anchor=False)
+    sc1, sc2 = st.columns(2)
+    with sc1:
+        render_sopa_signal_card("NIFTY 50 (5m)", intra_5m_map.get("^NSEI", pd.DataFrame()))
+    with sc2:
+        render_sopa_signal_card("BANK NIFTY (5m)", intra_5m_map.get("^NSEBANK", pd.DataFrame()))
 
     # 3) MACRO METRICS
     st.subheader("बाजारावर परिणाम करणाऱ्या मुख्य गोष्टी (भारतीय सोन्याच्या दरासह)", anchor=False)

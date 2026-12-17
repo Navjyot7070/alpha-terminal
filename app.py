@@ -162,6 +162,8 @@ def render_terminal_workspace() -> None:
         nifty_5m_raw=intra_5m_map.get("^NSEI"),
         bnifty_5m_raw=intra_5m_map.get("^NSEBANK"),
         session_status=session_status,
+        nifty_15m_raw=intra_15m_map.get("^NSEI"),
+        bnifty_15m_raw=intra_15m_map.get("^NSEBANK"),
     )
     macro = macro_summary["macro"]
     vix_val = macro_summary["vix_val"]

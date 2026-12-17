@@ -12,17 +12,20 @@ import requests
 POSITIVE_WORDS = [
     "surge", "surges", "surged", "gain", "gains", "gained", "rise", "rises", "rising",
     "rally", "rallies", "rallied", "beat", "beats", "growth", "profit", "profits",
-    "strong", "upgrade", "upgraded", "record", "high", "buy", "bullish", "outperform",
-    "wins", "win", "won", "order", "orders", "expansion", "approval", "approved",
-    "positive", "soar", "soars", "soared", "jump", "jumps", "jumped", "boost", "dividend",
-    "ceasefire", "truce", "stimulus",
+    "strong", "upgrade", "upgraded", "upgrades", "record", "high", "buy", "bullish",
+    "outperform", "wins", "win", "won", "order", "orders", "expansion", "approval",
+    "approved", "positive", "soar", "soars", "soared", "jump", "jumps", "jumped",
+    "boost", "dividend", "ceasefire", "truce", "stimulus", "rebound", "rebounds",
 ]
 
 NEGATIVE_WORDS = [
     "fall", "falls", "falling", "fell", "drop", "drops", "dropped", "loss", "losses",
-    "weak", "weakness", "downgrade", "downgraded", "sell", "selling", "bearish",
-    "underperform", "fraud", "probe", "decline", "declines", "declined", "miss", "misses",
-    "missed", "cut", "cuts", "negative", "lawsuit", "debt", "warning", "crash", "tumble",
+    "weak", "weakness", "downgrade", "downgraded", "downgrades", "sell", "selling",
+    "bearish", "underperform", "underweight", "reduce", "reduces", "reduced",
+    "avoid", "caution", "cautious", "headwind", "headwinds", "sluggish", "muted",
+    "concern", "concerns", "pressure", "pressured", "fraud", "probe", "decline",
+    "declines", "declined", "miss", "misses", "missed", "cut", "cuts", "trim",
+    "trims", "trimmed", "negative", "lawsuit", "debt", "warning", "crash", "tumble",
     "tumbles", "slump", "slumps", "plunge", "plunges", "penalty", "fine",
     "war", "conflict", "missile", "airstrike", "sanctions", "tariff", "tariffs",
     "recession", "escalation", "tensions", "crisis", "invasion", "blockade",
@@ -30,19 +33,34 @@ NEGATIVE_WORDS = [
 
 # Phrases evaluated before single-word scoring to prevent cancellation or inversion.
 PHRASE_OVERRIDES: list[tuple[re.Pattern[str], int]] = [
+    # Negation & failed-move phrases first so embedded positive words ("buy", "rate cut", "rally") do not flip polarity
+    (re.compile(r"\bnot\s+(?:a\s+|an\s+|good\s+|strong\s+)?(?:buy|bullish|outperform)\b", re.I), -1),
+    (re.compile(r"\bavoid(?:\s+(?:buying|fresh\s+longs?|stock|stocks|entry))?\b", re.I), -1),
+    (re.compile(r"\b(?:no|not|neither|without|unlikely)\s+(?:a\s+)?(?:rate\s+cut|rally|rebound|recovery|upside|relief|stimulus|ceasefire|deal)\b", re.I), -1),
+    (re.compile(r"\bnot\s+bearish\b", re.I), 1),
+    (re.compile(r"\bfails?\s+to\s+(?:hold|sustain|rally|gain|break|deliver)\b", re.I), -1),
     (re.compile(r"\bprofit\s+(?:falls|fell|drops|dropped|declines|slumps|dips)\b", re.I), -2),
     (re.compile(r"\bnet\s+loss\b", re.I), -2),
-    (re.compile(r"\b(?:narrows|cuts|trims|reduces)\s+loss(?:es)?\b", re.I), 1),
+    (re.compile(r"\b(?:narrows|cuts|trims|reduces)\s+(?:net\s+)?(?:loss(?:es)?|debt)\b", re.I), 1),
+    (re.compile(r"\b(?:cuts|trims|lowers|slashes|reduces)\s+(?:target(?:\s+price)?|rating|outlook|guidance)\b", re.I), -2),
+    (re.compile(r"\b(?:maintains?|gives?|assigns?|downgrades?\s+to)\s+reduce\b", re.I), -2),
     (re.compile(r"\bbeats?\s+(?:estimates|expectations|forecasts)\b", re.I), 2),
     (re.compile(r"\bmiss(?:es|ed)?\s+(?:estimates|expectations|forecasts)\b", re.I), -2),
     (re.compile(r"\b(?:bag|bags|bagged|wins|won|secures|secured)\s+order\b", re.I), 2),
-    (re.compile(r"\bno\s+(?:fall|drop|decline|loss)\b", re.I), 1),
+    (re.compile(r"\bno\s+(?:fall|drop|decline|loss|selloff|crash)\b", re.I), 1),
     (re.compile(r"\bprice\s+cut\b", re.I), -1),
     (re.compile(r"\b(?:rate\s+cut|dovish\s+fed|peace\s+(?:deal|talks)|ceasefire\s+deal)\b", re.I), 2),
     (re.compile(r"\b(?:rate\s+hike|hawkish\s+fed|trade\s+war|military\s+strike)\b", re.I), -2),
     (re.compile(r"\bgeopolitical\s+(?:tension|tensions|risk|crisis)\b", re.I), -2),
     (re.compile(r"\b(?:crude\s+)?oil\s+(?:spikes|surges|jumps|soars)\b", re.I), -2),
 ]
+
+_LONG_TERM_TARGET_RE = re.compile(
+    r"\b(?:target\s+price|price\s+target|12[- ]month\s+target|long[- ]term\s+target|"
+    r"brokerage\s+(?:sees|sets|maintains|initiates|reiterates)|fy2[6-9]|202[6-9]\s+target|"
+    r"upside\s+(?:potential|of\s+\d+%)|tp\s+(?:of|at|raised|cut))\b",
+    re.I,
+)
 
 _WAR_RISK_RE = re.compile(
     r"\b(?:war|conflict|missile|airstrike|sanctions|tariff|tariffs|invasion|blockade|geopolitical|ceasefire|trade\s+war)\b",
@@ -116,10 +134,15 @@ STOCK_NEWS_ALIASES: dict[str, list[str]] = {
 }
 
 
-def score_headline(text: str) -> int:
-    """Score a news headline using context phrases + word-boundary sentiment words."""
+def classify_headline_meta(text: str) -> dict:
+    """Return sentiment delta plus flags for long-term brokerage targets and geopolitical risk."""
     if not text:
-        return 0
+        return {
+            "delta": 0,
+            "is_long_term": False,
+            "is_geopolitical": False,
+            "context_tag": "",
+        }
     cleaned = text
     phrase_score = 0
     for pattern, weight in PHRASE_OVERRIDES:
@@ -129,7 +152,21 @@ def score_headline(text: str) -> int:
 
     pos = sum(1 for p in _POS_PATTERNS if p.search(cleaned))
     neg = sum(1 for p in _NEG_PATTERNS if p.search(cleaned))
-    return phrase_score + pos - neg
+    delta = phrase_score + pos - neg
+    is_long_term = bool(_LONG_TERM_TARGET_RE.search(text))
+    is_geopolitical = bool(_WAR_RISK_RE.search(text))
+    context_tag = "Non-Intraday / Long-Term Target" if is_long_term else ""
+    return {
+        "delta": delta,
+        "is_long_term": is_long_term,
+        "is_geopolitical": is_geopolitical,
+        "context_tag": context_tag,
+    }
+
+
+def score_headline(text: str) -> int:
+    """Score a news headline using context phrases + word-boundary sentiment words."""
+    return int(classify_headline_meta(text)["delta"])
 
 
 def fetch_rss_items(url: str, source_name: str, limit: int = 15, region: str = "INDIA") -> list[dict]:
@@ -145,12 +182,15 @@ def fetch_rss_items(url: str, source_name: str, limit: int = 15, region: str = "
             title = (item.findtext("title") or "").strip()
             link = (item.findtext("link") or "").strip()
             if title:
+                meta = classify_headline_meta(title)
                 out.append({
                     "title": title,
                     "link": link,
                     "source": source_name,
                     "region": region,
-                    "delta": score_headline(title),
+                    "delta": meta["delta"],
+                    "is_long_term": meta["is_long_term"],
+                    "context_tag": meta["context_tag"],
                 })
     except Exception:
         pass
@@ -199,21 +239,26 @@ def fetch_all_news_pool() -> list[dict]:
 
 
 def get_market_news_teji_mandi(pool: list[dict]) -> dict:
-    """Aggregate overall Indian + US/Global + War-risk news mood in Marathi."""
-    raw_score = sum(x["delta"] for x in pool)
+    """Aggregate overall Indian + US/Global + War-risk news tone strictly as background context."""
+    # Exclude non-intraday long-term brokerage target calls from intraday market-wide news score
+    intraday_relevant = [x for x in pool if not x.get("is_long_term")]
+    raw_score = sum(x.get("delta", 0) for x in intraday_relevant)
     global_items = [x for x in pool if x.get("region") == "GLOBAL"]
-    global_score = sum(x["delta"] for x in global_items)
+    global_score = sum(x.get("delta", 0) for x in global_items)
     war_alerts = [x for x in pool if _WAR_RISK_RE.search(x.get("title", ""))]
     neg_war_count = sum(1 for x in war_alerts if x.get("delta", 0) < 0)
 
     if raw_score >= 4:
-        mood = "तेजी (BULLISH)"
+        news_tone = "BULLISH_NEWS"
+        mood = "Bullish News (तेजीच्या बातम्या)"
         adj = 2
     elif raw_score <= -4:
-        mood = "मंदी (BEARISH)"
+        news_tone = "BEARISH_NEWS"
+        mood = "Bearish News (मंदीच्या बातम्या)"
         adj = -2
     else:
-        mood = "तटस्थ / मिश्र (NEUTRAL)"
+        news_tone = "NEUTRAL_MIXED"
+        mood = "Neutral / Mixed News (मिश्र बातम्या)"
         adj = 0
 
     if neg_war_count >= 2 or global_score <= -4:
@@ -227,11 +272,15 @@ def get_market_news_teji_mandi(pool: list[dict]) -> dict:
 
     return {
         "mood": mood,
+        "news_tone": news_tone,
+        "is_background_only": True,
+        "context_label": "Background News Context Only — ट्रेड निर्णय Price Action / VWAP / SMC वर आधारित ठेवा",
         "adj": adj,
         "raw_score": raw_score,
         "global_score": global_score,
         "global_items": global_items,
         "war_alerts": war_alerts,
+        "neg_war_count": neg_war_count,
         "global_summary": global_summary,
         "items": pool,
     }
@@ -264,25 +313,41 @@ def _build_stock_patterns(name: str, ticker: str) -> list[re.Pattern[str]]:
 
 
 def match_stock_news_fast(name: str, ticker: str, pool: list[dict]) -> tuple[int, str, list[dict]]:
-    """Match headlines relevant to a specific stock using word-boundary patterns."""
+    """Match headlines relevant to a specific stock as background context (labeling non-intraday targets)."""
     patterns = _build_stock_patterns(name, ticker)
-    matched = [
-        it for it in pool
-        if any(p.search(it.get("title", "")) for p in patterns)
-    ]
-    total_delta = sum(x["delta"] for x in matched)
-    sources_used = sorted({x["source"] for x in matched})
+    matched: list[dict] = []
+    for it in pool:
+        title = it.get("title", "")
+        if any(p.search(title) for p in patterns):
+            item_copy = dict(it)
+            if "is_long_term" not in item_copy:
+                meta = classify_headline_meta(title)
+                item_copy["is_long_term"] = meta["is_long_term"]
+                item_copy["context_tag"] = meta["context_tag"]
+            matched.append(item_copy)
 
-    if total_delta >= 2:
+    # Long-term target notes stay visible as background info but do not drive intraday bullish weighting
+    intraday_delta = sum(
+        0 if (x.get("is_long_term") and x.get("delta", 0) > 0) else int(x.get("delta", 0))
+        for x in matched
+    )
+    has_long_term_only = bool(matched) and all(x.get("is_long_term") for x in matched)
+    sources_used = sorted({x["source"] for x in matched})
+    src_str = ", ".join(sources_used[:3])
+
+    if has_long_term_only and intraday_delta >= 0:
+        news_score = 0
+        status = f"दीर्घकालीन Target बातमी (Non-Intraday: {src_str})"
+    elif intraday_delta >= 2:
         news_score = 2
-        status = f"तेजीचे संकेत ({', '.join(sources_used[:3])})"
-    elif total_delta <= -2:
+        status = f"Bullish News पार्श्वभूमी ({src_str})"
+    elif intraday_delta <= -2:
         news_score = -2
-        status = f"मंदीचे संकेत ({', '.join(sources_used[:3])})"
+        status = f"Bearish News पार्श्वभूमी ({src_str})"
     else:
         news_score = 0
         status = (
-            f"बातम्या मिश्र/तटस्थ ({', '.join(sources_used[:3])})"
+            f"बातम्या मिश्र/तटस्थ ({src_str})"
             if sources_used else "ताज्या बातम्या नाहीत"
         )
     return news_score, status, matched[:8]

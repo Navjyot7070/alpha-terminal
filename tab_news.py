@@ -10,11 +10,13 @@ def render_news_tab(*, idf: pd.DataFrame, news_market: dict) -> None:
     """Render Tab 4: Market News & Stock-Specific Sentiment."""
     st.subheader("शेअर बाजार बातम्या व तेजी-मंदी (Word-Boundary Engine)", anchor=False)
     global_sum = news_market.get("global_summary", "")
+    ctx_lbl = news_market.get("context_label", "Background News Context Only — ट्रेड निर्णय Price Action / VWAP / SMC वर आधारित ठेवा")
     st.info(
-        f"आजचा एकत्रित बातमी कल: **{news_market['mood']}** "
-        f"(News Score: {news_market['raw_score']:+d}) | Sources: Moneycontrol, Economic Times, Mint, Google News (India + US/Global)"
+        f"आजचा एकत्रित बातमी कल (Background Context): **{news_market['mood']}** "
+        f"(News Score: {news_market['raw_score']:+d}) | Sources: Moneycontrol, Economic Times, Mint, Google News (India + US/Global)\n\n"
+        f"ℹ️ **{ctx_lbl}**"
         + (f"\n\n{global_sum}" if global_sum else ""),
-        title="मार्केट व जागतिक बातमी कल",
+        title="मार्केट व जागतिक बातमी कल (पार्श्वभूमी संदर्भ)",
     )
 
     war_alerts = news_market.get("war_alerts") or []
@@ -32,10 +34,11 @@ def render_news_tab(*, idf: pd.DataFrame, news_market: dict) -> None:
         st.markdown("#### 🌐 आजच्या मुख्य मार्केट बातम्या")
         for item in news_market["items"][:20]:
             tag = "🟢 तेजी" if item["delta"] > 0 else ("🔴 मंदी" if item["delta"] < 0 else "🟡 तटस्थ")
+            lt_badge = " `Non-Intraday Target`" if item.get("is_long_term") else ""
             if item.get("link"):
-                st.markdown(f"- {tag} **[{item['source']}]** [{item['title']}]({item['link']})")
+                st.markdown(f"- {tag}{lt_badge} **[{item['source']}]** [{item['title']}]({item['link']})")
             else:
-                st.markdown(f"- {tag} **[{item['source']}]** {item['title']}")
+                st.markdown(f"- {tag}{lt_badge} **[{item['source']}]** {item['title']}")
 
     with ncol2:
         st.markdown("#### 🔍 निवडक शेअरच्या बातम्या")
@@ -45,9 +48,10 @@ def render_news_tab(*, idf: pd.DataFrame, news_market: dict) -> None:
         if nr["news_items"]:
             for n_item in nr["news_items"]:
                 tag = "🟢 तेजी" if n_item["delta"] > 0 else ("🔴 मंदी" if n_item["delta"] < 0 else "🟡 तटस्थ")
+                lt_badge = " `Non-Intraday Target`" if n_item.get("is_long_term") else ""
                 if n_item.get("link"):
-                    st.markdown(f"- {tag} **[{n_item['source']}]** [{n_item['title']}]({n_item['link']})")
+                    st.markdown(f"- {tag}{lt_badge} **[{n_item['source']}]** [{n_item['title']}]({n_item['link']})")
                 else:
-                    st.markdown(f"- {tag} **[{n_item['source']}]** {n_item['title']}")
+                    st.markdown(f"- {tag}{lt_badge} **[{n_item['source']}]** {n_item['title']}")
         else:
             st.caption("सध्याच्या ताज्या हेडलाईन्समध्ये या शेअरचा थेट उल्लेख आढळला नाही.")

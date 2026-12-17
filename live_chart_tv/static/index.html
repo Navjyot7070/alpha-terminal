@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Navjyot Terminal // Live Chart Prototype (Read-Only)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top HUD Control Bar -->
+    <header class="topbar">
+      <div class="brand-block">
+        <div class="brand-title">
+          <span class="pulse-dot" id="liveDot"></span>
+          <span>NAVJYOT TERMINAL</span>
+          <span class="badge-proto">LIGHTWEIGHT CHART</span>
+        </div>
+        <span class="badge-readonly">READ-ONLY ANALYTICAL VIEW</span>
+      </div>
+
+      <div class="controls-row">
+        <!-- Quick Symbol Chips -->
+        <div class="quick-symbols" id="quickSymbols">
+          <button type="button" class="chip active" data-symbol="^NSEI">NIFTY 50</button>
+          <button type="button" class="chip" data-symbol="^NSEBANK">BANK NIFTY</button>
+          <button type="button" class="chip" data-symbol="RELIANCE.NS">RELIANCE</button>
+          <button type="button" class="chip" data-symbol="HDFCBANK.NS">HDFC BANK</button>
+          <button type="button" class="chip" data-symbol="TCS.NS">TCS</button>
+          <button type="button" class="chip" data-symbol="SBIN.NS">SBI</button>
+        </div>
+
+        <!-- Full Symbol Selector -->
+        <label class="select-wrap" title="Switch Symbol">
+          <select id="symbolSelect" aria-label="Symbol"></select>
+        </label>
+
+        <!-- Timeframe Switcher -->
+        <div class="tf-group" id="tfGroup" role="group" aria-label="Timeframe">
+          <button type="button" class="tf-btn" data-tf="1m">1m</button>
+          <button type="button" class="tf-btn active" data-tf="5m">5m</button>
+          <button type="button" class="tf-btn" data-tf="15m">15m</button>
+        </div>
+
+        <!-- Overlay & Stream Toggles -->
+        <div class="toggle-group">
+          <label class="toggle-pill"><input type="checkbox" id="togEma" checked /> <span>EMA 9/20</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="togVwap" checked /> <span>VWAP</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="togSmc" checked /> <span>SMC Zones</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="togAuto" checked /> <span>Live 3s</span></label>
+        </div>
+
+        <!-- Action Buttons -->
+        <div class="btn-group">
+          <button type="button" class="action-btn" id="btnFit" title="Fit visible candles">Fit</button>
+          <button type="button" class="action-btn" id="btnRefresh" title="Force fresh fetch">Refresh</button>
+        </div>
+      </div>
+
+      <div class="status-cluster">
+        <span class="feed-pill" id="feedBadge">Connecting...</span>
+        <span class="latency-pill" id="latencyBadge">-- ms</span>
+      </div>
+    </header>
+
+    <!-- Live Quote + Crosshair OHLCV Legend Bar -->
+    <section class="legend-bar">
+      <div class="quote-main">
+        <span class="sym-name" id="lblSymbol">NIFTY 50</span>
+        <span class="sym-tf" id="lblTf">5m</span>
+        <span class="ltp-val" id="lblLtp">--</span>
+        <span class="chg-val" id="lblChg">--</span>
+      </div>
+      <div class="ohlcv-readout" id="ohlcvReadout">
+        <span class="bar-time" id="roTime">--</span>
+        <span>O <b id="roO">--</b></span>
+        <span>H <b id="roH">--</b></span>
+        <span>L <b id="roL">--</b></span>
+        <span>C <b id="roC">--</b></span>
+        <span class="sep">|</span>
+        <span class="ema9">EMA9 <b id="roEma9">--</b></span>
+        <span class="ema20">EMA20 <b id="roEma20">--</b></span>
+        <span class="vwap">VWAP <b id="roVwap">--</b></span>
+      </div>
+      <div class="warn-banner hidden" id="warnBanner"></div>
+    </section>
+
+    <!-- Compact 4-Card Analytical SMC HUD -->
+    <section class="smc-strip" id="smcStrip">
+      <div class="smc-card">
+        <div class="smc-title">1. LIQUIDITY (EQH / EQL / SWEEP)</div>
+        <div class="smc-main" id="smcLiqMain">--</div>
+        <div class="smc-sub" id="smcLiqSub">Scanning swing pools...</div>
+      </div>
+      <div class="smc-card">
+        <div class="smc-title">2. ACTIVE POI ZONE (OB + FVG)</div>
+        <div class="smc-main cyan" id="smcPoiMain">--</div>
+        <div class="smc-sub" id="smcPoiSub">Waiting for POI detection...</div>
+      </div>
+      <div class="smc-card">
+        <div class="smc-title">3. MTF STRUCTURE & STATUS</div>
+        <div class="smc-main" id="smcActionMain">WAIT</div>
+        <div class="smc-sub" id="smcActionSub">--</div>
+      </div>
+      <div class="smc-card">
+        <div class="smc-title">4. ANALYTICAL REF LEVELS</div>
+        <div class="smc-main green" id="smcExitMain">--</div>
+        <div class="smc-sub" id="smcExitSub">--</div>
+      </div>
+    </section>
+
+    <!-- TradingView Lightweight Charts Container -->
+    <main class="chart-stage">
+      <div id="chartContainer" class="chart-container"></div>
+      <div id="loadingOverlay" class="loading-overlay hidden">
+        <div class="spinner"></div>
+        <span>Loading Angel One data...</span>
+      </div>
+    </main>
+
+    <!-- Read-Only Disclaimer Footer -->
+    <footer class="disclaimer-bar">
+      <span>
+        <strong>Read-Only Analytical Prototype:</strong> Visual market telemetry, EMA/VWAP indicators, and Smart Money Concepts reference levels only. Not financial, investment, or trading advice. No automated or manual order execution.
+      </span>
+      <span class="footer-right" id="footerSync">Synced: --</span>
+    </footer>
+  </div>
+
+  <script src="/static/chart.js"></script>
+</body>
+</html>

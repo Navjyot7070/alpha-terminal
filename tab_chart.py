@@ -21,6 +21,7 @@ from liquidity_scalping import (
     format_smc_telegram_message,
     summarize_live_chart_levels,
 )
+from sopa_signal import render_sopa_signal_card
 from trading_engine import backtest_intraday_strategy, sf
 
 
@@ -510,6 +511,8 @@ def render_chart_tab(
                             alt=f"{chosen_name} 5-step liquidity scalping checklist",
                         )
 
+            render_sopa_signal_card(f"{chosen_name} ({tf})", df_live, prefix=pfx)
+
             pats = live_ohlc.get("recent_patterns", [])
             st.markdown("#### 🕯️ अलीकडील Pro Candlestick Patterns")
             if pats:
@@ -546,3 +549,12 @@ def render_chart_tab(
         st.dataframe(bt_trades, hide_index=True, alt=f"{chosen_name} 5-day intraday backtest trade history")
     else:
         st.info("मागील 5 दिवसांत या निकषांवर कोणताही पूर्ण Intraday ट्रेड तयार झाला नाही.")
+
+    with st.expander("📂 स्वतःचा Candle CSV तपासा — Sopa Signal Historical Accuracy", expanded=False):
+        st.caption("CSV फॉरमॅट: time, open, high, low, close, volume (किमान काही आठवड्यांचा intraday डेटा द्या).")
+        sopa_csv = st.file_uploader("Candle CSV अपलोड करा", type="csv", key="sopa_csv_upload")
+        if sopa_csv is not None:
+            try:
+                render_sopa_signal_card("Uploaded CSV", pd.read_csv(sopa_csv))
+            except Exception as exc:
+                st.error(f"CSV वाचताना त्रुटी आली: {exc}")

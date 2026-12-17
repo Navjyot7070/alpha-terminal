@@ -407,8 +407,9 @@ def _evaluate_index_price_action(
     df_5m_raw: pd.DataFrame | None,
     macro_entry: dict,
     live_quote: dict | None = None,
+    df_15m_raw: pd.DataFrame | None = None,
 ) -> dict:
-    """Evaluate live/intraday % change and price position relative to VWAP for an index."""
+    """Evaluate live/intraday % change, VWAP position, and 15m/5m structure alignment for an index."""
     price = float(macro_entry.get("price") or 0.0)
     chg = float(macro_entry.get("change") or 0.0)
     has_live_q = bool(live_quote and float(live_quote.get("ltp") or 0.0) > 0)
@@ -418,6 +419,9 @@ def _evaluate_index_price_action(
 
     vwap = 0.0
     vwap_pos = "UNKNOWN"
+    structure_5m = "UNKNOWN"
+    structure_15m = "UNKNOWN"
+
     if df_5m_raw is not None and not df_5m_raw.empty:
         df_adj = _inject_live_ltp(df_5m_raw, price if has_live_q else 0.0)
         df_ind = add_intraday_indicators(df_adj)
@@ -425,6 +429,8 @@ def _evaluate_index_price_action(
             levels = extract_session_levels(df_ind)
             last_px = sf(df_ind["Close"].iloc[-1], price)
             vwap = round(sf(df_ind["VWAP"].iloc[-1], 0.0), 2)
+            ema9_5 = sf(df_ind["EMA9"].iloc[-1], last_px)
+            ema20_5 = sf(df_ind["EMA20"].iloc[-1], last_px)
             if not has_live_q and last_px > 0:
                 price = round(last_px, 2)
             if not has_live_q and levels.get("today_bars", 0) >= 1 and levels.get("today_pct", 0.0) != 0.0:
@@ -436,6 +442,40 @@ def _evaluate_index_price_action(
                     vwap_pos = "BELOW"
                 else:
                     vwap_pos = "AT"
+            if len(df_ind) >= 20:
+                if ema9_5 > ema20_5 and price >= ema20_5:
+                    structure_5m = "BULLISH"
+                elif ema9_5 < ema20_5 and price <= ema20_5:
+                    structure_5m = "BEARISH"
+                else:
+                    structure_5m = "NEUTRAL"
+
+    if df_15m_raw is not None and not df_15m_raw.empty and len(df_15m_raw) >= 20:
+        df_15_ind = add_intraday_indicators(_inject_live_ltp(df_15m_raw, price if has_live_q else 0.0))
+        if not df_15_ind.empty:
+            c15 = sf(df_15_ind["Close"].iloc[-1], price)
+            e9_15 = sf(df_15_ind["EMA9"].iloc[-1], c15)
+            e20_15 = sf(df_15_ind["EMA20"].iloc[-1], c15)
+            if e9_15 > e20_15 and c15 >= e20_15:
+                structure_15m = "BULLISH"
+            elif e9_15 < e20_15 and c15 <= e20_15:
+                structure_15m = "BEARISH"
+            else:
+                structure_15m = "NEUTRAL"
+
+    if structure_15m in {"BULLISH", "BEARISH"} and structure_5m in {"BULLISH", "BEARISH"}:
+        if structure_15m == structure_5m:
+            mtf_alignment = f"ALIGNED_{structure_15m[:4]}"  # ALIGNED_BULL / ALIGNED_BEAR
+        else:
+            mtf_alignment = "MIXED"
+    elif structure_5m in {"BULLISH", "BEARISH"} and structure_15m == "UNKNOWN":
+        mtf_alignment = f"ALIGNED_{structure_5m[:4]}"
+    elif structure_15m in {"BULLISH", "BEARISH"} and structure_5m == "UNKNOWN":
+        mtf_alignment = f"ALIGNED_{structure_15m[:4]}"
+    elif structure_5m == "NEUTRAL" or structure_15m == "NEUTRAL":
+        mtf_alignment = "MIXED"
+    else:
+        mtf_alignment = "UNKNOWN"
 
     return {
         "label": label,
@@ -443,6 +483,9 @@ def _evaluate_index_price_action(
         "change": chg,
         "vwap": vwap,
         "vwap_pos": vwap_pos,
+        "structure_5m": structure_5m,
+        "structure_15m": structure_15m,
+        "mtf_alignment": mtf_alignment,
     }
 
 
@@ -454,8 +497,10 @@ def compute_macro_and_mood(
     nifty_5m_raw: pd.DataFrame | None = None,
     bnifty_5m_raw: pd.DataFrame | None = None,
     session_status: dict | None = None,
+    nifty_15m_raw: pd.DataFrame | None = None,
+    bnifty_15m_raw: pd.DataFrame | None = None,
 ) -> dict:
-    """Compute macro metrics, live index price-action vs VWAP, India VIX status, and overall market mood."""
+    """Compute macro metrics, heavy live price-action + 15m/5m alignment, background news, and overall mood."""
     macro: dict[str, dict] = {}
     for label, tkr in MACRO_MAP.items():
         p, c = pct_change_from_daily_df(macro_daily.get(label, pd.DataFrame()))
@@ -470,8 +515,12 @@ def compute_macro_and_mood(
     gold_inr_10g = round((gold_usd * usdinr / 31.1035) * 10 * gold_duty_gst_factor, 0) if gold_usd > 0 else 0.0
     macro["GOLD (भारत ₹/10g)"] = {"price": gold_inr_10g, "change": gold_chg}
 
-    n_pa = _evaluate_index_price_action("NIFTY 50", nifty_5m_raw, macro["NIFTY 50"], (live_quotes or {}).get("^NSEI"))
-    bn_pa = _evaluate_index_price_action("BANK NIFTY", bnifty_5m_raw, macro["BANK NIFTY"], (live_quotes or {}).get("^NSEBANK"))
+    n_pa = _evaluate_index_price_action(
+        "NIFTY 50", nifty_5m_raw, macro["NIFTY 50"], (live_quotes or {}).get("^NSEI"), df_15m_raw=nifty_15m_raw
+    )
+    bn_pa = _evaluate_index_price_action(
+        "BANK NIFTY", bnifty_5m_raw, macro["BANK NIFTY"], (live_quotes or {}).get("^NSEBANK"), df_15m_raw=bnifty_15m_raw
+    )
     macro["NIFTY 50"] = {"price": n_pa["price"], "change": n_pa["change"]}
     macro["BANK NIFTY"] = {"price": bn_pa["price"], "change": bn_pa["change"]}
 
@@ -545,11 +594,13 @@ def compute_macro_and_mood(
         "summary": us_india_summary,
     }
 
-    # --- Live Intraday Index Price Action (Nifty + Bank Nifty % change & VWAP position) ---
+    # --- Live Intraday Index Price Action (Nifty + Bank Nifty % change, VWAP, and 15m/5m structure alignment) ---
     n_chg = float(n_pa["change"])
     bn_chg = float(bn_pa["change"])
     n_vwap_pos = str(n_pa["vwap_pos"])
     bn_vwap_pos = str(bn_pa["vwap_pos"])
+    n_mtf = str(n_pa["mtf_alignment"])
+    bn_mtf = str(bn_pa["mtf_alignment"])
     price_action_score = 0
 
     if n_chg >= 0.75:
@@ -593,6 +644,20 @@ def compute_macro_and_mood(
         price_action_score -= 1
         reasons.append("Bank Nifty VWAP खाली")
 
+    if n_mtf == "ALIGNED_BULL":
+        price_action_score += 2
+        reasons.append("Nifty 15m+5m तेजी Align")
+    elif n_mtf == "ALIGNED_BEAR":
+        price_action_score -= 2
+        reasons.append("Nifty 15m+5m मंदी Align")
+    elif n_mtf == "MIXED":
+        reasons.append("Nifty 15m/5m मिश्र")
+
+    if bn_mtf == "ALIGNED_BULL":
+        price_action_score += 1
+    elif bn_mtf == "ALIGNED_BEAR":
+        price_action_score -= 1
+
     vix_val = macro["INDIA VIX"]["price"]
     vix_chg = macro["INDIA VIX"]["change"]
     if 0 < vix_val <= 15.0:
@@ -622,18 +687,31 @@ def compute_macro_and_mood(
     if macro["USD/INR"]["change"] > 0.5:
         external_score -= 1
 
-    external_score += news_market.get("adj", 0)
-    if news_market.get("adj", 0) != 0:
-        reasons.append(f"बातम्या: {news_market['mood']}")
+    # Keep news tone strictly as bounded (+/-1) background context so keywords alone never override price action
+    raw_news_adj = int(news_market.get("adj", 0))
+    bg_news_adj = 1 if raw_news_adj > 0 else (-1 if raw_news_adj < 0 else 0)
+    external_score += bg_news_adj
+    if bg_news_adj != 0:
+        reasons.append(f"पार्श्वभूमी बातम्या: {news_market.get('mood', 'मिश्र')}")
 
     score = external_score + price_action_score
 
-    # Price-action contradiction guard: do not label Market Mood BULLISH while Nifty/Bank Nifty are falling or below VWAP
+    # Price-action + 15m/5m structure contradiction guard:
+    # News/external keywords alone must not force BULLISH or BEARISH while live indices disagree or remain flat/mixed.
+    has_intraday_pa = (
+        n_vwap_pos != "UNKNOWN"
+        or bn_vwap_pos != "UNKNOWN"
+        or n_mtf != "UNKNOWN"
+        or bn_mtf != "UNKNOWN"
+        or n_chg != 0.0
+        or bn_chg != 0.0
+    )
     is_live_session = True if session_status is None else bool(session_status.get("is_live_market", True))
     indices_falling = (
         n_chg <= -0.35
         or bn_chg <= -0.35
         or (n_vwap_pos == "BELOW" and bn_vwap_pos == "BELOW" and (n_chg < 0 or bn_chg < 0))
+        or (n_mtf == "ALIGNED_BEAR" and bn_mtf == "ALIGNED_BEAR" and n_vwap_pos == "BELOW")
     )
     strong_selloff = (
         n_chg <= -0.50
@@ -646,33 +724,61 @@ def compute_macro_and_mood(
         and n_vwap_pos == "ABOVE"
         and bn_vwap_pos == "ABOVE"
     )
+    mtf_mixed_or_bear = n_mtf == "ALIGNED_BEAR" or bn_mtf == "ALIGNED_BEAR" or (n_mtf == "MIXED" and bn_mtf == "MIXED")
+    news_vs_pa_conflict = (
+        (raw_news_adj > 0 and (price_action_score <= -1 or indices_falling))
+        or (raw_news_adj < 0 and (price_action_score >= 1 or strong_rally))
+    )
 
     divergence_note = ""
+    is_conflict = False
     if strong_selloff:
         score = min(score, -4)
-        if external_score > 0:
+        if external_score > 0 or raw_news_adj > 0:
+            is_conflict = True
             divergence_note = "बाह्य/बातमी संकेत सकारात्मक असले तरी Nifty आणि Bank Nifty दोन्ही प्रत्यक्षात घसरत (VWAP खाली) असल्यामुळे मंदी/सावधगिरी लागू केली आहे."
-    elif indices_falling and (score >= 4 or external_score >= 2):
+    elif indices_falling and (score >= 4 or external_score >= 2 or raw_news_adj > 0):
+        is_conflict = True
         if score >= 4:
             score = min(score, 1)
-        divergence_note = "US/VIX/बातमी संकेत सकारात्मक असले तरी Nifty/Bank Nifty प्रत्यक्ष भावात घसरत (VWAP खाली) आहेत — त्यामुळे तेजी दाखवली नाही."
+        divergence_note = "US/VIX/बातमी संकेत सकारात्मक असले तरी Nifty/Bank Nifty प्रत्यक्ष भावात घसरत (VWAP खाली) आहेत — Mixed / Caution लागू."
+    elif news_vs_pa_conflict:
+        is_conflict = True
+        score = max(-2, min(2, score))
+        divergence_note = "बातमी पार्श्वभूमी आणि प्रत्यक्ष Price Action परस्परविरोधी आहेत — Mixed / Caution (एकतर्फी ट्रेड टाळा)."
     elif strong_rally and (score <= -4 or external_score <= -2):
+        is_conflict = True
         if score <= -4:
             score = max(score, -1)
-        divergence_note = "जागतिक संकेत कमकुवत असले तरी Nifty आणि Bank Nifty दोन्ही VWAP वर मजबूत तेजीत आहेत."
+        divergence_note = "जागतिक/बातमी संकेत कमकुवत असले तरी Nifty आणि Bank Nifty दोन्ही VWAP वर मजबूत तेजीत आहेत — Mixed / Caution."
+    elif has_intraday_pa and score >= 4 and (price_action_score <= 0 or mtf_mixed_or_bear):
+        is_conflict = True
+        score = min(score, 2)
+        divergence_note = "बाह्य/बातमी गुण असले तरी प्रत्यक्ष Index Price Action / 15m-5m Alignment कन्फर्म नाही — Mixed / Caution."
+    elif has_intraday_pa and score <= -4 and price_action_score >= 0:
+        is_conflict = True
+        score = max(score, -2)
+        divergence_note = "बाह्य/बातमी गुण नकारात्मक असले तरी प्रत्यक्ष Index Price Action मंदीत नाही — Mixed / Caution."
 
     if score >= 4:
         mood = "BULLISH"
         risk = "मध्यम"
         text = "🟢 बाजार तेजीकडे झुकलेला (BULLISH)"
+        conflict_status = "Aligned Bullish"
     elif score <= -4:
         mood = "BEARISH"
         risk = "जास्त"
         text = "🔴 बाजार मंदीकडे झुकलेला (BEARISH)"
+        conflict_status = "Aligned Bearish" if not is_conflict else "Price-Action Bearish (News Conflict)"
     else:
         mood = "NEUTRAL"
         risk = "मध्यम ते जास्त"
-        text = "🟡 बाजार स्पष्ट दिशेत नाही (NEUTRAL / SIDEWAYS)"
+        if is_conflict:
+            text = "⚠️ मिश्र व सावध स्थिती (Mixed / Caution)"
+            conflict_status = "Mixed / Caution"
+        else:
+            text = "🟡 बाजार स्पष्ट दिशेत नाही (NEUTRAL / SIDEWAYS)"
+            conflict_status = "Neutral / Sideways"
 
     def _vwap_lbl(pos: str, vwap_v: float) -> str:
         if pos == "ABOVE":
@@ -681,13 +787,22 @@ def compute_macro_and_mood(
             return f"VWAP खाली ({vwap_v:,.0f})"
         return "VWAP डेटा नाही" if pos == "UNKNOWN" else f"VWAP जवळ ({vwap_v:,.0f})"
 
+    def _mtf_lbl(tag: str) -> str:
+        if tag == "ALIGNED_BULL":
+            return "15m+5m तेजी"
+        if tag == "ALIGNED_BEAR":
+            return "15m+5m मंदी"
+        if tag == "MIXED":
+            return "15m/5m मिश्र"
+        return "15m/5m N/A"
+
     price_action_summary = (
-        f"Nifty {n_chg:+.2f}% ({_vwap_lbl(n_vwap_pos, n_pa['vwap'])}) | "
-        f"Bank Nifty {bn_chg:+.2f}% ({_vwap_lbl(bn_vwap_pos, bn_pa['vwap'])}) "
+        f"Nifty {n_chg:+.2f}% ({_vwap_lbl(n_vwap_pos, n_pa['vwap'])}, {_mtf_lbl(n_mtf)}) | "
+        f"Bank Nifty {bn_chg:+.2f}% ({_vwap_lbl(bn_vwap_pos, bn_pa['vwap'])}, {_mtf_lbl(bn_mtf)}) "
         f"[Price Score: {price_action_score:+d}]"
     )
     external_summary = (
-        f"S&P {sp500_chg:+.2f}% | VIX {vix_val:.1f} | बातम्या: {news_market.get('mood', 'तटस्थ')} "
+        f"S&P {sp500_chg:+.2f}% | VIX {vix_val:.1f} | पार्श्वभूमी बातम्या: {news_market.get('mood', 'Neutral / Mixed News')} "
         f"[External Score: {external_score:+d}]"
     )
 
@@ -699,6 +814,8 @@ def compute_macro_and_mood(
         "external_score": external_score,
         "price_action_score": price_action_score,
         "market_mood": mood,
+        "conflict_status": conflict_status,
+        "is_conflict": is_conflict,
         "risk_level": risk,
         "market_text": text,
         "market_reasons": reasons,
@@ -707,6 +824,7 @@ def compute_macro_and_mood(
         "price_action_summary": price_action_summary,
         "external_summary": external_summary,
         "divergence_note": divergence_note,
+        "news_context_label": str(news_market.get("mood") or "Neutral / Mixed News"),
     }
 
 
@@ -1093,11 +1211,19 @@ def analyze_stock_both(
             score += 1 if score > 0 else (-1 if score < 0 else 0)
             why.append(f"ADX {adx:.0f}")
 
-        score += news_score
+        # News acts strictly as background confirmation (+/-1) and never overrides opposite price action
         if news_score > 0:
-            why.append("बातम्यांत तेजी")
+            if price > vwap and c_price > vwap and ema9 >= ema20 and mtf_dir >= 0:
+                score += 1
+                why.append("बातम्यांत तेजी (Aligned)")
+            elif price < vwap or mtf_dir < 0:
+                why.append("बातम्या तेजीत पण भाव कमकुवत (Mixed / Caution)")
         elif news_score < 0:
-            why.append("बातम्यांत मंदी")
+            if price < vwap and c_price < vwap and ema9 <= ema20 and mtf_dir <= 0:
+                score -= 1
+                why.append("बातम्यांत मंदी (Aligned)")
+            elif price > vwap or mtf_dir > 0:
+                why.append("बातम्या मंदीत पण भाव मजबूत (Mixed / Caution)")
 
         pat_name = str(confirm_bar.get("Pattern", "") or "")
         pat_bias = str(confirm_bar.get("Pattern_Bias", "") or "")
@@ -1232,7 +1358,10 @@ def analyze_stock_both(
         if d_adx >= 20:
             d_score += 1 if d_score > 0 else 0
 
-        d_score += news_score
+        if news_score > 0 and d_score > 0:
+            d_score += 1
+        elif news_score < 0 and d_score < 0:
+            d_score -= 1
 
         recent_low = sf(df_daily["Low"].tail(20).min(), d_price * 0.94)
         swing_support = round(max(recent_low, d_price - 2.2 * d_atr), 2)
@@ -1612,10 +1741,10 @@ def analyze_options_buyer_verdict(
         lot_size=lot_size,
     )
 
-    # Pillar 1: News
+    # Pillar 1: News (strictly +/-1 background context — cannot override price trend)
     news_adj = int(news_market.get("adj", 0))
     news_mood = news_market.get("mood", "तटस्थ")
-    news_pts = 2 if news_adj > 0 else (-2 if news_adj < 0 else 0)
+    news_pts = 1 if news_adj > 0 else (-1 if news_adj < 0 else 0)
 
     # Pillar 2: Candle Pattern
     pat = str(idx_data.get("pattern", "कोणताही नाही") or "कोणताही नाही")
@@ -1692,7 +1821,7 @@ def analyze_options_buyer_verdict(
 
     total_score = news_pts + pat_pts + vol_pts + trend_pts + pcr_pts + us_pts
 
-    # Pillar 6: Theta / Sideways / Timing Gate
+    # Pillar 6: Theta / Sideways / Timing / Price-Action Conflict Gate
     blocked_reason = ""
     if not session_status.get("allow_new_intraday", True):
         blocked_reason = session_status.get("label", "No-Trade वेळ")
@@ -1700,6 +1829,10 @@ def analyze_options_buyer_verdict(
         blocked_reason = f"Sideways बाजार (ADX {adx:.1f} < 17) — Theta Decay खाऊन टाकेल!"
     elif theta_info["decay_risk"] == "EXTREME" and abs(total_score) < 6:
         blocked_reason = "Expiry जवळ EXTREME Theta Decay — अति मजबूत ब्रेकआऊटशिवाय Option घेऊ नका"
+    elif (news_pts > 0 and trend_pts < 0) or (news_pts < 0 and trend_pts > 0):
+        blocked_reason = "Mixed / Caution — बातमी पार्श्वभूमी आणि प्रत्यक्ष Index Trend विरुद्ध दिशेत आहेत"
+    elif abs(trend_pts) < 2 and abs(total_score) >= 3:
+        blocked_reason = "Mixed / Caution — फक्त बातम्या/बाह्य संकेतांवर Option घेऊ नका (स्पष्ट Index Trend प्रलंबित)"
 
     if blocked_reason:
         verdict = "WAIT / NO OPTION TRADE"
