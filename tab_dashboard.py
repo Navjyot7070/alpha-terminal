@@ -166,21 +166,23 @@ def render_dashboard_tab(
     """Render Tab 1: Live Trading Dashboard."""
     st.subheader("आजचा आपला प्लॅन", anchor=False)
 
+    pa_sum = macro_summary.get("price_action_summary", "")
+    ext_sum = macro_summary.get("external_summary", "")
+    div_note = macro_summary.get("divergence_note", "")
+    mood_body = f"{macro_summary['market_text']} | धोका: {macro_summary['risk_level']} | Market Score: {market_score:+d}"
+    if pa_sum:
+        mood_body += f"\n\n📈 **प्रत्यक्ष भाव (Price Action):** {pa_sum}"
+    if ext_sum:
+        mood_body += f"\n\n🌐 **बाह्य संकेत (External):** {ext_sum}"
+    if div_note:
+        mood_body += f"\n\n⚠️ **सावध सूचना:** {div_note}"
+
     if market_mood == "BULLISH":
-        st.success(
-            f"{macro_summary['market_text']} | धोका: {macro_summary['risk_level']} | Market Score: {market_score:+d}",
-            title="मार्केट कल (Market Mood)",
-        )
+        st.success(mood_body, title="मार्केट कल (Market Mood)")
     elif market_mood == "BEARISH":
-        st.error(
-            f"{macro_summary['market_text']} | धोका: {macro_summary['risk_level']} | Market Score: {market_score:+d}",
-            title="मार्केट कल (Market Mood)",
-        )
+        st.error(mood_body, title="मार्केट कल (Market Mood)")
     else:
-        st.warning(
-            f"{macro_summary['market_text']} | धोका: {macro_summary['risk_level']} | Market Score: {market_score:+d}",
-            title="मार्केट कल (Market Mood)",
-        )
+        st.warning(mood_body, title="मार्केट कल (Market Mood)")
 
     if session_status["warning"]:
         st.warning(session_status["warning"], title="मार्केट वेळ सूचना")

@@ -539,6 +539,66 @@ class TestAlfaTerminal(unittest.TestCase):
         self.assertEqual(nm["global_score"], -6)
         self.assertIn("युद्ध", nm["global_summary"])
 
+    def test_market_mood_weighs_live_price_action_and_vwap(self):
+        from trading_engine import MACRO_MAP, compute_macro_and_mood
+
+        # Bullish external cues: US up, VIX low (13.5), News bullish (+2)
+        macro_daily = {lbl: pd.DataFrame({"Close": [100.0, 100.0]}) for lbl in MACRO_MAP}
+        macro_daily["S&P 500"] = pd.DataFrame({"Close": [100.0, 101.2]})
+        macro_daily["NASDAQ"] = pd.DataFrame({"Close": [100.0, 101.5]})
+        macro_daily["DOW"] = pd.DataFrame({"Close": [100.0, 100.8]})
+        macro_daily["INDIA VIX"] = pd.DataFrame({"Close": [14.0, 13.5]})
+        bull_news = {"adj": 2, "mood": "तेजी (BULLISH)"}
+
+        # Falling 5m Nifty & Bank Nifty below VWAP despite bullish external cues
+        df_fall = _make_intraday_df(days=2, bars_per_day=30, trend=-0.8)
+        live_q_fall = {
+            "^NSEI": {"ltp": float(df_fall["Close"].iloc[-1]), "change": -0.45},
+            "^NSEBANK": {"ltp": float(df_fall["Close"].iloc[-1]), "change": -0.40},
+        }
+        res_div = compute_macro_and_mood(
+            macro_daily, bull_news,
+            live_quotes=live_q_fall,
+            nifty_5m_raw=df_fall,
+            bnifty_5m_raw=df_fall,
+            session_status={"is_live_market": True},
+        )
+        self.assertNotEqual(res_div["market_mood"], "BULLISH")
+        self.assertLess(res_div["price_action_score"], 0)
+        self.assertEqual(res_div["price_action"]["nifty"]["vwap_pos"], "BELOW")
+        self.assertTrue(res_div["divergence_note"])
+
+        # Sharp double-index selloff below VWAP -> BEARISH even if external cues were positive
+        live_q_crash = {
+            "^NSEI": {"ltp": float(df_fall["Close"].iloc[-1]), "change": -0.85},
+            "^NSEBANK": {"ltp": float(df_fall["Close"].iloc[-1]), "change": -0.90},
+        }
+        res_bear = compute_macro_and_mood(
+            macro_daily, bull_news,
+            live_quotes=live_q_crash,
+            nifty_5m_raw=df_fall,
+            bnifty_5m_raw=df_fall,
+            session_status={"is_live_market": True},
+        )
+        self.assertEqual(res_bear["market_mood"], "BEARISH")
+        self.assertLessEqual(res_bear["market_score"], -4)
+
+        # Rallying Nifty & Bank Nifty above VWAP + bullish cues -> BULLISH
+        df_rise = _make_intraday_df(days=2, bars_per_day=30, trend=0.8)
+        live_q_rise = {
+            "^NSEI": {"ltp": float(df_rise["Close"].iloc[-1]), "change": 0.65},
+            "^NSEBANK": {"ltp": float(df_rise["Close"].iloc[-1]), "change": 0.70},
+        }
+        res_bull = compute_macro_and_mood(
+            macro_daily, bull_news,
+            live_quotes=live_q_rise,
+            nifty_5m_raw=df_rise,
+            bnifty_5m_raw=df_rise,
+            session_status={"is_live_market": True},
+        )
+        self.assertEqual(res_bull["market_mood"], "BULLISH")
+        self.assertEqual(res_bull["price_action"]["nifty"]["vwap_pos"], "ABOVE")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -155,7 +155,13 @@ def render_terminal_workspace() -> None:
 
     macro_daily = {lbl: daily_map.get(tkr, pd.DataFrame()) for lbl, tkr in MACRO_MAP.items()}
     macro_summary = compute_macro_and_mood(
-        macro_daily, news_market, gold_duty_gst_factor=gold_factor, live_quotes=angel_quotes
+        macro_daily,
+        news_market,
+        gold_duty_gst_factor=gold_factor,
+        live_quotes=angel_quotes,
+        nifty_5m_raw=intra_5m_map.get("^NSEI"),
+        bnifty_5m_raw=intra_5m_map.get("^NSEBANK"),
+        session_status=session_status,
     )
     macro = macro_summary["macro"]
     vix_val = macro_summary["vix_val"]

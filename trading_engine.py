@@ -402,13 +402,60 @@ def pct_change_from_daily_df(df: pd.DataFrame) -> tuple[float, float]:
     return round(cur, 2), round(pct, 2)
 
 
+def _evaluate_index_price_action(
+    label: str,
+    df_5m_raw: pd.DataFrame | None,
+    macro_entry: dict,
+    live_quote: dict | None = None,
+) -> dict:
+    """Evaluate live/intraday % change and price position relative to VWAP for an index."""
+    price = float(macro_entry.get("price") or 0.0)
+    chg = float(macro_entry.get("change") or 0.0)
+    has_live_q = bool(live_quote and float(live_quote.get("ltp") or 0.0) > 0)
+    if has_live_q:
+        price = round(float(live_quote["ltp"]), 2)
+        chg = round(float(live_quote["change"]), 2)
+
+    vwap = 0.0
+    vwap_pos = "UNKNOWN"
+    if df_5m_raw is not None and not df_5m_raw.empty:
+        df_adj = _inject_live_ltp(df_5m_raw, price if has_live_q else 0.0)
+        df_ind = add_intraday_indicators(df_adj)
+        if not df_ind.empty:
+            levels = extract_session_levels(df_ind)
+            last_px = sf(df_ind["Close"].iloc[-1], price)
+            vwap = round(sf(df_ind["VWAP"].iloc[-1], 0.0), 2)
+            if not has_live_q and last_px > 0:
+                price = round(last_px, 2)
+            if not has_live_q and levels.get("today_bars", 0) >= 1 and levels.get("today_pct", 0.0) != 0.0:
+                chg = round(float(levels["today_pct"]), 2)
+            if vwap > 0 and price > 0:
+                if price > vwap * 1.0002:
+                    vwap_pos = "ABOVE"
+                elif price < vwap * 0.9998:
+                    vwap_pos = "BELOW"
+                else:
+                    vwap_pos = "AT"
+
+    return {
+        "label": label,
+        "price": price,
+        "change": chg,
+        "vwap": vwap,
+        "vwap_pos": vwap_pos,
+    }
+
+
 def compute_macro_and_mood(
     macro_daily: dict[str, pd.DataFrame],
     news_market: dict,
     gold_duty_gst_factor: float = 1.0918,
     live_quotes: dict[str, dict] | None = None,
+    nifty_5m_raw: pd.DataFrame | None = None,
+    bnifty_5m_raw: pd.DataFrame | None = None,
+    session_status: dict | None = None,
 ) -> dict:
-    """Compute macro metrics, Indian 24K Gold ₹/10g, India VIX status, and overall market mood."""
+    """Compute macro metrics, live index price-action vs VWAP, India VIX status, and overall market mood."""
     macro: dict[str, dict] = {}
     for label, tkr in MACRO_MAP.items():
         p, c = pct_change_from_daily_df(macro_daily.get(label, pd.DataFrame()))
@@ -423,7 +470,12 @@ def compute_macro_and_mood(
     gold_inr_10g = round((gold_usd * usdinr / 31.1035) * 10 * gold_duty_gst_factor, 0) if gold_usd > 0 else 0.0
     macro["GOLD (भारत ₹/10g)"] = {"price": gold_inr_10g, "change": gold_chg}
 
-    score = 0
+    n_pa = _evaluate_index_price_action("NIFTY 50", nifty_5m_raw, macro["NIFTY 50"], (live_quotes or {}).get("^NSEI"))
+    bn_pa = _evaluate_index_price_action("BANK NIFTY", bnifty_5m_raw, macro["BANK NIFTY"], (live_quotes or {}).get("^NSEBANK"))
+    macro["NIFTY 50"] = {"price": n_pa["price"], "change": n_pa["change"]}
+    macro["BANK NIFTY"] = {"price": bn_pa["price"], "change": bn_pa["change"]}
+
+    external_score = 0
     reasons: list[str] = []
 
     sp500_chg = float(macro["S&P 500"]["change"])
@@ -432,26 +484,26 @@ def compute_macro_and_mood(
     us_score = 0
 
     if sp500_chg > 0.3:
-        score += 2
+        external_score += 2
         us_score += 2
         reasons.append("US market सकारात्मक")
     elif sp500_chg < -0.3:
-        score -= 2
+        external_score -= 2
         us_score -= 2
         reasons.append("US market कमकुवत")
 
     if nasdaq_chg > 0.4:
-        score += 1
+        external_score += 1
         us_score += 1
     elif nasdaq_chg < -0.4:
-        score -= 1
+        external_score -= 1
         us_score -= 1
 
     if dow_chg > 0.35:
-        score += 1
+        external_score += 1
         us_score += 1
     elif dow_chg < -0.35:
-        score -= 1
+        external_score -= 1
         us_score -= 1
 
     if us_score >= 2:
@@ -477,7 +529,7 @@ def compute_macro_and_mood(
     war_alerts = news_market.get("war_alerts") or []
     neg_war_hits = sum(1 for x in war_alerts if x.get("delta", 0) < 0)
     if neg_war_hits >= 2:
-        score -= 1
+        external_score -= 1
         reasons.append("⚠️ जागतिक/युद्ध तणाव बातम्या")
 
     if global_news_summary:
@@ -493,50 +545,121 @@ def compute_macro_and_mood(
         "summary": us_india_summary,
     }
 
-    if macro["NIFTY 50"]["change"] > 0.35:
-        score += 2
-        reasons.append("Nifty मजबूत")
-    elif macro["NIFTY 50"]["change"] < -0.35:
-        score -= 2
-        reasons.append("Nifty कमकुवत")
+    # --- Live Intraday Index Price Action (Nifty + Bank Nifty % change & VWAP position) ---
+    n_chg = float(n_pa["change"])
+    bn_chg = float(bn_pa["change"])
+    n_vwap_pos = str(n_pa["vwap_pos"])
+    bn_vwap_pos = str(bn_pa["vwap_pos"])
+    price_action_score = 0
 
-    if macro["BANK NIFTY"]["change"] > 0.35:
-        score += 1
-    elif macro["BANK NIFTY"]["change"] < -0.35:
-        score -= 1
+    if n_chg >= 0.75:
+        price_action_score += 3
+        reasons.append(f"Nifty मजबूत ({n_chg:+.2f}%)")
+    elif n_chg >= 0.35:
+        price_action_score += 2
+        reasons.append(f"Nifty तेजीत ({n_chg:+.2f}%)")
+    elif n_chg >= 0.12:
+        price_action_score += 1
+    elif n_chg <= -0.75:
+        price_action_score -= 3
+        reasons.append(f"Nifty मोठी घसरण ({n_chg:+.2f}%)")
+    elif n_chg <= -0.35:
+        price_action_score -= 2
+        reasons.append(f"Nifty घसरला ({n_chg:+.2f}%)")
+    elif n_chg <= -0.12:
+        price_action_score -= 1
+
+    if bn_chg >= 0.75:
+        price_action_score += 2
+        reasons.append(f"Bank Nifty मजबूत ({bn_chg:+.2f}%)")
+    elif bn_chg >= 0.35:
+        price_action_score += 1
+    elif bn_chg <= -0.75:
+        price_action_score -= 2
+        reasons.append(f"Bank Nifty मोठी घसरण ({bn_chg:+.2f}%)")
+    elif bn_chg <= -0.35:
+        price_action_score -= 1
+        reasons.append(f"Bank Nifty घसरला ({bn_chg:+.2f}%)")
+
+    if n_vwap_pos == "ABOVE":
+        price_action_score += 1
+    elif n_vwap_pos == "BELOW":
+        price_action_score -= 2
+        reasons.append("Nifty VWAP खाली")
+
+    if bn_vwap_pos == "ABOVE":
+        price_action_score += 1
+    elif bn_vwap_pos == "BELOW":
+        price_action_score -= 1
+        reasons.append("Bank Nifty VWAP खाली")
 
     vix_val = macro["INDIA VIX"]["price"]
     vix_chg = macro["INDIA VIX"]["change"]
     if 0 < vix_val <= 15.0:
-        score += 2
+        external_score += 2
         vix_text = f"🟢 VIX शांत ({vix_val:.2f}) — बाजार सकारात्मक व स्थिर"
         reasons.append(f"India VIX शांत ({vix_val:.1f} ≤ 15)")
     elif 15.0 < vix_val <= 20.0:
         vix_text = f"🟡 VIX मध्यम ({vix_val:.2f}) — चढ-उतार शक्य, स्टॉपलॉस ठेवा"
     elif vix_val > 20.0:
-        score -= 2
+        external_score -= 2
         vix_text = f"🔴 VIX जास्त ({vix_val:.2f}) — बाजारात भीती व मोठा धोका"
         reasons.append(f"India VIX जास्त ({vix_val:.1f} > 20)")
     else:
         vix_text = "🟡 VIX डेटा उपलब्ध नाही"
 
     if vix_chg > 6:
-        score -= 1
+        external_score -= 1
     elif vix_chg < -6:
-        score += 1
+        external_score += 1
 
     if macro["CRUDE OIL"]["change"] > 1.5:
-        score -= 1
+        external_score -= 1
         reasons.append("Crude वाढले")
     elif macro["CRUDE OIL"]["change"] < -1.5:
-        score += 1
+        external_score += 1
 
     if macro["USD/INR"]["change"] > 0.5:
-        score -= 1
+        external_score -= 1
 
-    score += news_market.get("adj", 0)
+    external_score += news_market.get("adj", 0)
     if news_market.get("adj", 0) != 0:
         reasons.append(f"बातम्या: {news_market['mood']}")
+
+    score = external_score + price_action_score
+
+    # Price-action contradiction guard: do not label Market Mood BULLISH while Nifty/Bank Nifty are falling or below VWAP
+    is_live_session = True if session_status is None else bool(session_status.get("is_live_market", True))
+    indices_falling = (
+        n_chg <= -0.35
+        or bn_chg <= -0.35
+        or (n_vwap_pos == "BELOW" and bn_vwap_pos == "BELOW" and (n_chg < 0 or bn_chg < 0))
+    )
+    strong_selloff = (
+        n_chg <= -0.50
+        and bn_chg <= -0.50
+        and (n_vwap_pos == "BELOW" or bn_vwap_pos == "BELOW" or not is_live_session)
+    )
+    strong_rally = (
+        n_chg >= 0.50
+        and bn_chg >= 0.50
+        and n_vwap_pos == "ABOVE"
+        and bn_vwap_pos == "ABOVE"
+    )
+
+    divergence_note = ""
+    if strong_selloff:
+        score = min(score, -4)
+        if external_score > 0:
+            divergence_note = "बाह्य/बातमी संकेत सकारात्मक असले तरी Nifty आणि Bank Nifty दोन्ही प्रत्यक्षात घसरत (VWAP खाली) असल्यामुळे मंदी/सावधगिरी लागू केली आहे."
+    elif indices_falling and (score >= 4 or external_score >= 2):
+        if score >= 4:
+            score = min(score, 1)
+        divergence_note = "US/VIX/बातमी संकेत सकारात्मक असले तरी Nifty/Bank Nifty प्रत्यक्ष भावात घसरत (VWAP खाली) आहेत — त्यामुळे तेजी दाखवली नाही."
+    elif strong_rally and (score <= -4 or external_score <= -2):
+        if score <= -4:
+            score = max(score, -1)
+        divergence_note = "जागतिक संकेत कमकुवत असले तरी Nifty आणि Bank Nifty दोन्ही VWAP वर मजबूत तेजीत आहेत."
 
     if score >= 4:
         mood = "BULLISH"
@@ -551,16 +674,39 @@ def compute_macro_and_mood(
         risk = "मध्यम ते जास्त"
         text = "🟡 बाजार स्पष्ट दिशेत नाही (NEUTRAL / SIDEWAYS)"
 
+    def _vwap_lbl(pos: str, vwap_v: float) -> str:
+        if pos == "ABOVE":
+            return f"VWAP वर ({vwap_v:,.0f})"
+        if pos == "BELOW":
+            return f"VWAP खाली ({vwap_v:,.0f})"
+        return "VWAP डेटा नाही" if pos == "UNKNOWN" else f"VWAP जवळ ({vwap_v:,.0f})"
+
+    price_action_summary = (
+        f"Nifty {n_chg:+.2f}% ({_vwap_lbl(n_vwap_pos, n_pa['vwap'])}) | "
+        f"Bank Nifty {bn_chg:+.2f}% ({_vwap_lbl(bn_vwap_pos, bn_pa['vwap'])}) "
+        f"[Price Score: {price_action_score:+d}]"
+    )
+    external_summary = (
+        f"S&P {sp500_chg:+.2f}% | VIX {vix_val:.1f} | बातम्या: {news_market.get('mood', 'तटस्थ')} "
+        f"[External Score: {external_score:+d}]"
+    )
+
     return {
         "macro": macro,
         "vix_val": vix_val,
         "vix_status_text": vix_text,
         "market_score": score,
+        "external_score": external_score,
+        "price_action_score": price_action_score,
         "market_mood": mood,
         "risk_level": risk,
         "market_text": text,
         "market_reasons": reasons,
         "us_impact": us_impact,
+        "price_action": {"nifty": n_pa, "bank_nifty": bn_pa},
+        "price_action_summary": price_action_summary,
+        "external_summary": external_summary,
+        "divergence_note": divergence_note,
     }
 
 
