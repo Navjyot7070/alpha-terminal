@@ -701,6 +701,42 @@ class TestAlfaTerminal(unittest.TestCase):
         pct_th, _ = history(out_up, THAMBA)
         self.assertIsNone(pct_th)
 
+    def test_compute_macro_and_mood_defensive_none_and_uses_nifty_15m(self):
+        from trading_engine import compute_macro_and_mood
+
+        # 1. All None / empty DataFrames never crash (Angel One standby gaps)
+        res_empty = compute_macro_and_mood(
+            macro_daily=None,
+            news_market=None,
+            live_quotes={"^NSEI": None},
+            nifty_5m_raw=None,
+            bnifty_5m_raw=pd.DataFrame(),
+            nifty_15m_raw=None,
+            bnifty_15m_raw=pd.DataFrame(),
+            session_status=None,
+        )
+        self.assertIn(res_empty["market_mood"], {"NEUTRAL", "BULLISH", "BEARISH"})
+        self.assertEqual(res_empty["price_action"]["nifty"]["structure_15m"], "UNKNOWN")
+
+        # 2. Providing nifty_15m_raw directly updates structure_15m and price_action_score
+        df_15m_bull = _make_intraday_df(days=2, bars_per_day=15, trend=1.2)
+        res_15m = compute_macro_and_mood(
+            macro_daily={},
+            news_market={"adj": 0, "mood": "Neutral"},
+            nifty_5m_raw=None,
+            nifty_15m_raw=df_15m_bull,
+        )
+        self.assertEqual(res_15m["price_action"]["nifty"]["structure_15m"], "BULLISH")
+        self.assertGreater(res_15m["price_action_score"], 0)
+
+        # 3. Short standby 15m sample (8 bars < 20) handled safely without crash
+        res_short = compute_macro_and_mood(
+            macro_daily={},
+            news_market={},
+            nifty_15m_raw=df_15m_bull.tail(8),
+        )
+        self.assertIn(res_short["price_action"]["nifty"]["structure_15m"], {"BULLISH", "BEARISH", "NEUTRAL"})
+
 
 if __name__ == "__main__":
     unittest.main()

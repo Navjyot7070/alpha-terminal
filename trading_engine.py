@@ -390,14 +390,20 @@ def select_confirmation_bar(df: pd.DataFrame, now_ist: datetime | None = None, i
     return live_bar, live_bar, None, used_prev
 
 
-def pct_change_from_daily_df(df: pd.DataFrame) -> tuple[float, float]:
+def _safe_df(df: object) -> pd.DataFrame:
+    """Return a valid DataFrame or an empty DataFrame when None/non-DataFrame."""
+    return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+
+
+def pct_change_from_daily_df(df: pd.DataFrame | None) -> tuple[float, float]:
     """Compute latest close and daily % change from a normalized daily dataframe."""
-    if df is None or len(df) < 2:
-        if df is not None and len(df) == 1:
-            return round(sf(df["Close"].iloc[-1]), 2), 0.0
+    safe_df = _safe_df(df)
+    if safe_df.empty or "Close" not in safe_df.columns or len(safe_df) < 2:
+        if not safe_df.empty and "Close" in safe_df.columns and len(safe_df) == 1:
+            return round(sf(safe_df["Close"].iloc[-1]), 2), 0.0
         return 0.0, 0.0
-    cur = sf(df["Close"].iloc[-1])
-    prev = sf(df["Close"].iloc[-2])
+    cur = sf(safe_df["Close"].iloc[-1])
+    prev = sf(safe_df["Close"].iloc[-2])
     pct = ((cur - prev) / prev * 100.0) if prev else 0.0
     return round(cur, 2), round(pct, 2)
 
@@ -405,25 +411,28 @@ def pct_change_from_daily_df(df: pd.DataFrame) -> tuple[float, float]:
 def _evaluate_index_price_action(
     label: str,
     df_5m_raw: pd.DataFrame | None,
-    macro_entry: dict,
+    macro_entry: dict | None,
     live_quote: dict | None = None,
     df_15m_raw: pd.DataFrame | None = None,
 ) -> dict:
     """Evaluate live/intraday % change, VWAP position, and 15m/5m structure alignment for an index."""
-    price = float(macro_entry.get("price") or 0.0)
-    chg = float(macro_entry.get("change") or 0.0)
-    has_live_q = bool(live_quote and float(live_quote.get("ltp") or 0.0) > 0)
+    macro_safe = macro_entry if isinstance(macro_entry, dict) else {}
+    quote_safe = live_quote if isinstance(live_quote, dict) else {}
+    price = sf(macro_safe.get("price"), 0.0)
+    chg = sf(macro_safe.get("change"), 0.0)
+    has_live_q = bool(quote_safe and sf(quote_safe.get("ltp"), 0.0) > 0)
     if has_live_q:
-        price = round(float(live_quote["ltp"]), 2)
-        chg = round(float(live_quote["change"]), 2)
+        price = round(sf(quote_safe.get("ltp"), price), 2)
+        chg = round(sf(quote_safe.get("change"), chg), 2)
 
     vwap = 0.0
     vwap_pos = "UNKNOWN"
     structure_5m = "UNKNOWN"
     structure_15m = "UNKNOWN"
 
-    if df_5m_raw is not None and not df_5m_raw.empty:
-        df_adj = _inject_live_ltp(df_5m_raw, price if has_live_q else 0.0)
+    df_5m_clean = _safe_df(df_5m_raw)
+    if not df_5m_clean.empty:
+        df_adj = _inject_live_ltp(df_5m_clean, price if has_live_q else 0.0)
         df_ind = add_intraday_indicators(df_adj)
         if not df_ind.empty:
             levels = extract_session_levels(df_ind)
@@ -450,18 +459,28 @@ def _evaluate_index_price_action(
                 else:
                     structure_5m = "NEUTRAL"
 
-    if df_15m_raw is not None and not df_15m_raw.empty and len(df_15m_raw) >= 20:
-        df_15_ind = add_intraday_indicators(_inject_live_ltp(df_15m_raw, price if has_live_q else 0.0))
+    df_15m_clean = _safe_df(df_15m_raw)
+    if not df_15m_clean.empty and len(df_15m_clean) >= 6:
+        df_15_ind = add_intraday_indicators(_inject_live_ltp(df_15m_clean, price if has_live_q else 0.0))
         if not df_15_ind.empty:
             c15 = sf(df_15_ind["Close"].iloc[-1], price)
             e9_15 = sf(df_15_ind["EMA9"].iloc[-1], c15)
             e20_15 = sf(df_15_ind["EMA20"].iloc[-1], c15)
-            if e9_15 > e20_15 and c15 >= e20_15:
-                structure_15m = "BULLISH"
-            elif e9_15 < e20_15 and c15 <= e20_15:
-                structure_15m = "BEARISH"
+            if len(df_15_ind) >= 20:
+                if e9_15 > e20_15 and c15 >= e20_15:
+                    structure_15m = "BULLISH"
+                elif e9_15 < e20_15 and c15 <= e20_15:
+                    structure_15m = "BEARISH"
+                else:
+                    structure_15m = "NEUTRAL"
             else:
-                structure_15m = "NEUTRAL"
+                # Short live/standby 15m history fallback using EMA9 slope anchor
+                if c15 > e9_15 * 1.0005:
+                    structure_15m = "BULLISH"
+                elif c15 < e9_15 * 0.9995:
+                    structure_15m = "BEARISH"
+                else:
+                    structure_15m = "NEUTRAL"
 
     if structure_15m in {"BULLISH", "BEARISH"} and structure_5m in {"BULLISH", "BEARISH"}:
         if structure_15m == structure_5m:
@@ -490,8 +509,8 @@ def _evaluate_index_price_action(
 
 
 def compute_macro_and_mood(
-    macro_daily: dict[str, pd.DataFrame],
-    news_market: dict,
+    macro_daily: dict[str, pd.DataFrame] | None,
+    news_market: dict | None,
     gold_duty_gst_factor: float = 1.0918,
     live_quotes: dict[str, dict] | None = None,
     nifty_5m_raw: pd.DataFrame | None = None,
@@ -501,12 +520,17 @@ def compute_macro_and_mood(
     bnifty_15m_raw: pd.DataFrame | None = None,
 ) -> dict:
     """Compute macro metrics, heavy live price-action + 15m/5m alignment, background news, and overall mood."""
+    macro_daily_safe = macro_daily if isinstance(macro_daily, dict) else {}
+    news_market = news_market if isinstance(news_market, dict) else {}
+    live_quotes_safe = live_quotes if isinstance(live_quotes, dict) else {}
+
     macro: dict[str, dict] = {}
     for label, tkr in MACRO_MAP.items():
-        p, c = pct_change_from_daily_df(macro_daily.get(label, pd.DataFrame()))
-        if live_quotes and tkr in live_quotes and live_quotes[tkr].get("ltp", 0) > 0:
-            p = round(float(live_quotes[tkr]["ltp"]), 2)
-            c = round(float(live_quotes[tkr]["change"]), 2)
+        p, c = pct_change_from_daily_df(_safe_df(macro_daily_safe.get(label)))
+        q_item = live_quotes_safe.get(tkr)
+        if isinstance(q_item, dict) and sf(q_item.get("ltp"), 0.0) > 0:
+            p = round(sf(q_item.get("ltp"), p), 2)
+            c = round(sf(q_item.get("change"), c), 2)
         macro[label] = {"price": p, "change": c}
 
     gold_usd = macro.get("GOLD_USD", {}).get("price", 0.0)
@@ -516,10 +540,18 @@ def compute_macro_and_mood(
     macro["GOLD (भारत ₹/10g)"] = {"price": gold_inr_10g, "change": gold_chg}
 
     n_pa = _evaluate_index_price_action(
-        "NIFTY 50", nifty_5m_raw, macro["NIFTY 50"], (live_quotes or {}).get("^NSEI"), df_15m_raw=nifty_15m_raw
+        "NIFTY 50",
+        _safe_df(nifty_5m_raw),
+        macro["NIFTY 50"],
+        live_quotes_safe.get("^NSEI"),
+        df_15m_raw=_safe_df(nifty_15m_raw),
     )
     bn_pa = _evaluate_index_price_action(
-        "BANK NIFTY", bnifty_5m_raw, macro["BANK NIFTY"], (live_quotes or {}).get("^NSEBANK"), df_15m_raw=bnifty_15m_raw
+        "BANK NIFTY",
+        _safe_df(bnifty_5m_raw),
+        macro["BANK NIFTY"],
+        live_quotes_safe.get("^NSEBANK"),
+        df_15m_raw=_safe_df(bnifty_15m_raw),
     )
     macro["NIFTY 50"] = {"price": n_pa["price"], "change": n_pa["change"]}
     macro["BANK NIFTY"] = {"price": bn_pa["price"], "change": bn_pa["change"]}
@@ -844,9 +876,11 @@ def suggest_option_strike(label: str, price: float, signal: str, vix_val: float)
     return f"{atm} PE (ATM) किंवा {itm} PE (ITM){iv_note}"
 
 
-def _inject_live_ltp(df_raw: pd.DataFrame, live_ltp: float) -> pd.DataFrame:
+def _inject_live_ltp(df_raw: pd.DataFrame | None, live_ltp: float) -> pd.DataFrame:
     """Apply live LTP onto the latest candle before computing indicators/levels."""
-    if df_raw is None or df_raw.empty or live_ltp <= 0:
+    if df_raw is None or not isinstance(df_raw, pd.DataFrame) or df_raw.empty:
+        return pd.DataFrame()
+    if live_ltp <= 0:
         return df_raw
     out = df_raw.copy()
     last_idx = out.index[-1]

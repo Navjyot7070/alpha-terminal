@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+import importlib
+import inspect
 
 import pandas as pd
 import streamlit as st
@@ -154,17 +156,28 @@ def render_terminal_workspace() -> None:
     news_market = get_market_news_teji_mandi(news_pool)
 
     macro_daily = {lbl: daily_map.get(tkr, pd.DataFrame()) for lbl, tkr in MACRO_MAP.items()}
-    macro_summary = compute_macro_and_mood(
-        macro_daily,
-        news_market,
-        gold_duty_gst_factor=gold_factor,
-        live_quotes=angel_quotes,
-        nifty_5m_raw=intra_5m_map.get("^NSEI"),
-        bnifty_5m_raw=intra_5m_map.get("^NSEBANK"),
-        session_status=session_status,
-        nifty_15m_raw=intra_15m_map.get("^NSEI"),
-        bnifty_15m_raw=intra_15m_map.get("^NSEBANK"),
-    )
+    mood_fn = compute_macro_and_mood
+    mood_kwargs = {
+        "gold_duty_gst_factor": gold_factor,
+        "live_quotes": angel_quotes,
+        "nifty_5m_raw": intra_5m_map.get("^NSEI"),
+        "bnifty_5m_raw": intra_5m_map.get("^NSEBANK"),
+        "session_status": session_status,
+        "nifty_15m_raw": intra_15m_map.get("^NSEI"),
+        "bnifty_15m_raw": intra_15m_map.get("^NSEBANK"),
+    }
+    try:
+        sig_params = inspect.signature(mood_fn).parameters
+        if "nifty_15m_raw" not in sig_params:
+            import trading_engine as _te_mod
+            importlib.reload(_te_mod)
+            mood_fn = _te_mod.compute_macro_and_mood
+            sig_params = inspect.signature(mood_fn).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+            mood_kwargs = {k: v for k, v in mood_kwargs.items() if k in sig_params}
+    except Exception:
+        pass
+    macro_summary = mood_fn(macro_daily, news_market, **mood_kwargs)
     macro = macro_summary["macro"]
     vix_val = macro_summary["vix_val"]
     market_mood = macro_summary["market_mood"]
